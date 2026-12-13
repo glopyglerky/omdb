@@ -48,7 +48,7 @@ pub(crate) const MAX_BTREE_DEPTH: usize = 128;
 
 pub(super) type Checksum = u128;
 // Dummy value. Final value will be computed during commit
-pub(super) const DEFERRED: Checksum = 999;
+pub(crate) const DEFERRED: Checksum = 999;
 
 // The key to store in a branch node between a child whose greatest key is `left` and the next,
 // whose least key is `right`. Branch keys only route lookups, so a `Key` implementation may
@@ -319,127 +319,112 @@ impl<V: Value + 'static> Drop for AccessGuard<'_, V> {
     }
 }
 
+// The tree that an AccessGuardMut belongs to, without its key type
+pub(crate) trait ReplaceValue<V: Value + 'static> {
+    // Replaces the value of `key`, which must be in the tree, splitting pages as an insertion
+    // would. Returns the new value, and the index of its entry in the leaf.
+    fn replace_value<'a>(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<(AccessGuardMutInPlace<'a, V>, usize)>;
+}
+
+enum MutEntry<'a, V: Value + 'static> {
+    // The value in its leaf, and the index of its entry
+    Leaf(AccessGuardMutInPlace<'a, V>, usize),
+    // A copy of the entry, as the key followed by the value, and the length of the key.
+    //
+    // A value that does not fit in its leaf is replaced by inserting it into the tree, which has
+    // to read the leaf, and then frees it. Neither is possible while the guard holds the leaf
+    // mutably, so insert() releases it first. This copy is what remains of the entry meanwhile:
+    // the key to insert, and the value for value() to return if the insertion fails. The guard is
+    // only in this state during that insertion, and after it if it failed.
+    Detached(Vec<u8>, usize),
+}
+
 pub struct AccessGuardMut<'a, V: Value + 'static> {
-    page: PageMut<'a>,
-    offset: usize,
-    len: usize,
-    entry_index: usize,
-    parent: Option<(PageMut<'a>, usize)>,
-    page_allocator: PageAllocator,
-    allocated: Arc<PageTracker>,
-    root_ref: &'a mut BtreeHeader,
+    entry: MutEntry<'a, V>,
+    tree: &'a mut (dyn ReplaceValue<V> + Send + Sync + 'static),
     key_width: Option<usize>,
-    _value_type: PhantomData<V>,
 }
 
 impl<'a, V: Value + 'static> AccessGuardMut<'a, V> {
-    #[allow(clippy::too_many_arguments)]
+    // The page of `value` must be uncommitted
     pub(crate) fn new(
-        page: PageMut<'a>,
-        offset: usize,
-        len: usize,
+        value: AccessGuardMutInPlace<'a, V>,
         entry_index: usize,
-        parent: Option<(PageMut<'a>, usize)>,
-        page_allocator: PageAllocator,
-        allocated: Arc<PageTracker>,
-        root_ref: &'a mut BtreeHeader,
+        tree: &'a mut (dyn ReplaceValue<V> + Send + Sync + 'static),
         key_width: Option<usize>,
     ) -> Self {
-        assert!(page_allocator.uncommitted(page.get_page_number()));
-        if let Some((ref parent_page, _)) = parent {
-            assert!(page_allocator.uncommitted(parent_page.get_page_number()));
-        }
         AccessGuardMut {
-            page,
-            offset,
-            len,
-            entry_index,
-            parent,
-            page_allocator,
-            allocated,
-            root_ref,
+            entry: MutEntry::Leaf(value, entry_index),
+            tree,
             key_width,
-            _value_type: PhantomData,
         }
     }
 
     /// Access the stored value
     pub fn value(&self) -> V::SelfType<'_> {
-        V::from_bytes(&self.page.memory()[self.offset..(self.offset + self.len)])
+        match &self.entry {
+            MutEntry::Leaf(value, _) => {
+                V::from_bytes(&value.page.memory()[value.offset..(value.offset + value.len)])
+            }
+            MutEntry::Detached(entry, key_len) => V::from_bytes(&entry[*key_len..]),
+        }
     }
 
     /// Replace the stored value
     pub fn insert<'v>(&mut self, value: impl Borrow<V::SelfType<'v>>) -> Result<()> {
         let value_bytes = V::as_bytes(value.borrow());
+        let value_bytes = value_bytes.as_ref();
 
         // Enforce the same size limits as the other write paths (Table::insert, the entry() API).
         // Without this, replacing a value via get_mut()/and_modify() could bypass the limit.
-        let value_len = value_bytes.as_ref().len();
+        let value_len = value_bytes.len();
         if value_len > MAX_VALUE_LENGTH {
             return Err(StorageError::ValueTooLarge(value_len));
         }
-        let key_len = {
-            let accessor = LeafAccessor::new(self.page.memory(), self.key_width, V::fixed_width());
-            accessor.entry(self.entry_index).unwrap().key().len()
+        let key_len = match &self.entry {
+            MutEntry::Leaf(value, index) => {
+                let accessor =
+                    LeafAccessor::new(value.page.memory(), self.key_width, V::fixed_width());
+                accessor.entry(*index).unwrap().key().len()
+            }
+            MutEntry::Detached(_, key_len) => *key_len,
         };
         if value_len + key_len > MAX_PAIR_LENGTH {
             return Err(StorageError::ValueTooLarge(value_len + key_len));
         }
 
-        if LeafMutator::sufficient_replace_inplace_space(
-            &self.page,
-            self.entry_index,
-            self.key_width,
-            V::fixed_width(),
-            value_bytes.as_ref(),
-        ) {
-            let mut mutator =
-                LeafMutator::new(self.page.memory_mut(), self.key_width, V::fixed_width());
-            mutator.replace(self.entry_index, value_bytes.as_ref());
-        } else {
-            let accessor = LeafAccessor::new(self.page.memory(), self.key_width, V::fixed_width());
-            let mut builder = LeafBuilder::new(
-                &self.page_allocator,
-                &self.allocated,
-                accessor.num_pairs(),
+        if let MutEntry::Leaf(value, index) = &mut self.entry {
+            if LeafMutator::sufficient_replace_inplace_space(
+                &value.page,
+                *index,
                 self.key_width,
                 V::fixed_width(),
-            );
-
-            for i in 0..accessor.num_pairs() {
-                let entry = accessor.entry(i).unwrap();
-                if i == self.entry_index {
-                    builder.push(entry.key(), value_bytes.as_ref());
-                } else {
-                    builder.push(entry.key(), entry.value());
-                }
+                value_bytes,
+            ) {
+                let mut mutator =
+                    LeafMutator::new(value.page.memory_mut(), self.key_width, V::fixed_width());
+                mutator.replace(*index, value_bytes);
+                let accessor =
+                    LeafAccessor::new(value.page.memory(), self.key_width, V::fixed_width());
+                value.offset = accessor.offset_of_value(*index).unwrap();
+                value.len = value_len;
+                return Ok(());
             }
-
-            let new_page = builder.build()?;
-
-            // Update parent branch page if it exists, otherwise update root
-            if let Some((ref mut parent_page, parent_entry_index)) = self.parent {
-                let mut mutator = BranchMutator::new(parent_page.memory_mut());
-                mutator.write_child_page(parent_entry_index, new_page.get_page_number(), DEFERRED);
-            } else {
-                self.root_ref.root = new_page.get_page_number();
-                self.root_ref.checksum = DEFERRED;
-            }
-
-            let old_page_number = self.page.get_page_number();
-            self.page = new_page;
-            assert!(
-                self.page_allocator
-                    .free_if_uncommitted(old_page_number, &self.allocated)
-            );
+            let accessor = LeafAccessor::new(value.page.memory(), self.key_width, V::fixed_width());
+            let entry = accessor.entry(*index).unwrap();
+            self.entry = MutEntry::Detached([entry.key(), entry.value()].concat(), key_len);
         }
 
-        // Update our page reference to the new page and recalculate offset/length
-        let new_accessor = LeafAccessor::new(self.page.memory(), self.key_width, V::fixed_width());
-        let (new_start, new_end) = new_accessor.value_range(self.entry_index).unwrap();
-
-        self.offset = new_start;
-        self.len = new_end - new_start;
+        // The leaf has to be rebuilt, and may have to split, as in any other insertion
+        let MutEntry::Detached(entry, _) = &self.entry else {
+            unreachable!();
+        };
+        let (value, index) = self.tree.replace_value(&entry[..key_len], value_bytes)?;
+        self.entry = MutEntry::Leaf(value, index);
 
         Ok(())
     }
@@ -467,6 +452,12 @@ impl<'a, V: Value + 'static> AccessGuardMutInPlace<'a, V> {
             len,
             _value_type: PhantomData,
         }
+    }
+
+    // The index in its leaf of the entry for `key`, which this value must belong to
+    pub(super) fn entry_index<K: Key>(&self, key: &[u8]) -> usize {
+        let accessor = LeafAccessor::new(self.page.memory(), K::fixed_width(), V::fixed_width());
+        accessor.find_key::<K>(key).unwrap()
     }
 }
 
@@ -529,7 +520,7 @@ impl<'a> LeafAccessor<'a> {
         }
     }
 
-    #[cfg(not(redb_no_std))]
+    #[cfg(feature = "std")]
     pub(super) fn print_node<K: Key, V: Value>(&self, include_value: bool) {
         let mut i = 0;
         while let Some(entry) = self.entry(i) {
@@ -1013,7 +1004,7 @@ impl<'a, 'b> LeafBuilder<'a, 'b> {
 // page sizes and tiny pairs); otherwise build() would panic in RawLeafBuilder::new.
 // build_split() clamps each half. A single pair never splits: it gets its own larger page,
 // matching the single-large-value handling elsewhere. Shared by LeafBuilder::should_split and
-// the mutator's run repacking (build_replacement_leaves), which must agree.
+// the greedy packing of runs (pack_leaf_ranges), which must agree.
 pub(super) fn leaf_split_required(
     num_pairs: usize,
     keys_values_bytes: usize,
@@ -1028,6 +1019,42 @@ pub(super) fn leaf_split_required(
         fixed_value_size,
         page_size,
     ) && num_pairs > 1
+}
+
+// Greedy packing of pairs into leaves: the range of the pairs that each leaf takes, given the key
+// and value bytes of each pair. A leaf is cut whenever the next pair would require a split, so
+// every leaf is packed as full as the pairs allow. A leaf can still end up sparse when the next
+// pair is close to a page in size. Shared by the mutator's run repacking
+// (build_replacement_leaves) and compaction's leaf packing.
+pub(super) fn pack_leaf_ranges(
+    pair_bytes: impl Iterator<Item = usize>,
+    fixed_key_size: Option<usize>,
+    fixed_value_size: Option<usize>,
+    page_size: usize,
+) -> Vec<Range<usize>> {
+    let mut plan = Vec::new();
+    let mut start = 0;
+    let mut end = 0;
+    let mut bytes = 0;
+    for pair_bytes in pair_bytes {
+        if leaf_split_required(
+            end - start + 1,
+            bytes + pair_bytes,
+            fixed_key_size,
+            fixed_value_size,
+            page_size,
+        ) {
+            plan.push(start..end);
+            start = end;
+            bytes = 0;
+        }
+        bytes += pair_bytes;
+        end += 1;
+    }
+    if start < end {
+        plan.push(start..end);
+    }
+    plan
 }
 
 // True when a leaf holding these pairs fits into a single order zero page.
@@ -1839,7 +1866,7 @@ impl<'b, T: Page> BranchAccessor<'b, T> {
         }
     }
 
-    #[cfg(not(redb_no_std))]
+    #[cfg(feature = "std")]
     pub(super) fn print_node(&self) {
         eprint!(
             "Internal[ (page={:?}), child_0={:?}",

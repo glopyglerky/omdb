@@ -274,41 +274,6 @@ impl TableTreeMut {
         self.pending_table_updates.clear();
     }
 
-    #[cfg_attr(
-        any(not(debug_assertions), feature = "experimental-api-5"),
-        expect(dead_code)
-    )]
-    pub(crate) fn visit_all_pages<F>(&self, mut visitor: F) -> Result
-    where
-        F: FnMut(&PagePath) -> Result,
-    {
-        // All the pages in the table tree itself
-        self.tree.visit_all_pages(&mut visitor)?;
-
-        // All the normal tables
-        for entry in self.list_tables(TableType::Normal)? {
-            let definition = self
-                .get_table_untyped(&entry, TableType::Normal)
-                .map_err(|e| e.into_storage_error_or_corrupted("Internal corruption"))?
-                .unwrap();
-            definition.visit_all_pages(self.page_allocator.resolver(), PageHint::None, |path| {
-                visitor(path)
-            })?;
-        }
-
-        for entry in self.list_tables(TableType::Multimap)? {
-            let definition = self
-                .get_table_untyped(&entry, TableType::Multimap)
-                .map_err(|e| e.into_storage_error_or_corrupted("Internal corruption"))?
-                .unwrap();
-            definition.visit_all_pages(self.page_allocator.resolver(), PageHint::None, |path| {
-                visitor(path)
-            })?;
-        }
-
-        Ok(())
-    }
-
     // Queues an update to the table root
     pub(crate) fn stage_update_table_root(
         &mut self,
@@ -666,13 +631,25 @@ impl TableTreeMut {
         }
     }
 
-    // Returns the paths to the n pages that are closest to the end of the database
+    // Returns the paths to the n pages that are closest to the end of the database, of those
+    // that `include` accepts
     // The return value is sorted, according to path.page_number()'s Ord
     pub(crate) fn highest_index_pages(
         &self,
         n: usize,
+        include: impl Fn(PageNumber) -> bool,
         output: &mut BTreeMap<PageNumber, PagePath>,
     ) -> Result {
+        let mut visitor = |path: &PagePath| {
+            if include(path.page_number()) {
+                output.insert(path.page_number(), path.clone());
+                while output.len() > n {
+                    output.pop_first();
+                }
+            }
+            Ok(())
+        };
+
         for entry in self.tree.range::<RangeFull, &str>(&(..))? {
             let entry = entry?;
             let mut definition = entry.value();
@@ -682,24 +659,14 @@ impl TableTreeMut {
                 definition.set_header(*updated_root, *updated_length);
             }
 
-            definition.visit_all_pages(self.page_allocator.resolver(), PageHint::None, |path| {
-                output.insert(path.page_number(), path.clone());
-                while output.len() > n {
-                    output.pop_first();
-                }
-                Ok(())
-            })?;
+            definition.visit_all_pages(
+                self.page_allocator.resolver(),
+                PageHint::None,
+                &mut visitor,
+            )?;
         }
 
-        self.tree.visit_all_pages(|path| {
-            output.insert(path.page_number(), path.clone());
-            while output.len() > n {
-                output.pop_first();
-            }
-            Ok(())
-        })?;
-
-        Ok(())
+        self.tree.visit_all_pages(visitor)
     }
 
     pub(crate) fn relocate_tables(
@@ -731,6 +698,34 @@ impl TableTreeMut {
         self.tree.relocate(relocation_map)?;
 
         Ok(())
+    }
+
+    // Packs the tables into fewer pages, replacing about `budget` pages at most. Returns whether
+    // any table changed
+    pub(crate) fn pack_tables(&mut self, budget: &mut usize) -> Result<bool> {
+        let mut packed = false;
+        for entry in self.tree.range::<RangeFull, &str>(&(..))? {
+            if *budget == 0 {
+                break;
+            }
+            let entry = entry?;
+            let mut definition = entry.value();
+            if let Some((updated_root, updated_length, _)) =
+                self.pending_table_updates.get(entry.key())
+            {
+                definition.set_header(*updated_root, *updated_length);
+            }
+            if let Some(new_root) =
+                definition.pack_tree(&self.page_allocator, &self.freed_pages, budget)?
+            {
+                self.pending_table_updates.insert(
+                    entry.key().to_string(),
+                    (Some(new_root), definition.get_length(), true),
+                );
+                packed = true;
+            }
+        }
+        Ok(packed)
     }
 
     pub fn stats(&self) -> Result<DatabaseStats> {

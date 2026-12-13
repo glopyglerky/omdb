@@ -1,8 +1,9 @@
 use crate::CacheStats;
+use crate::db::MODE_RANGE;
 use crate::db::{
-    BACKEND_LOCK_RANGE, CONSISTENT_BYTE, ConcurrencyMode, FULL_RANGE, LEGACY_READER_BYTE,
-    PROTOCOL_GENERATION_BYTE, PROTOCOL_GENERATION_BYTES, SHARED_READER_BYTE, SHARED_WRITER_BYTE,
-    TXN_BASE, WHOLE_FILE_READER_BYTE, WRITER_BYTE, byte_range,
+    BACKEND_LOCK_RANGE, CONSISTENT_BYTE, ConcurrencyMode, FULL_RANGE, PROTOCOL_GENERATION_BYTE,
+    PROTOCOL_GENERATION_BYTES, SHARED_READER_BYTE, SHARED_WRITER_BYTE, TXN_BASE,
+    WHOLE_FILE_READER_BYTE, WRITER_BYTE, byte_range,
 };
 use crate::error::LockResultExt;
 use crate::sync::Mutex;
@@ -25,7 +26,6 @@ use crate::{DatabaseError, Result, StorageBackend, StorageError};
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
-use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -33,7 +33,7 @@ use core::cmp::{max, min};
 use core::convert::TryInto;
 use core::mem;
 use core::ops::{Bound, Deref, Range};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 #[cfg(feature = "logging")]
 use log::{error, warn};
 
@@ -118,6 +118,11 @@ impl PageResolver {
     pub(crate) fn count_allocated_pages(&self) -> Result<u64> {
         self.mem.count_allocated_pages()
     }
+
+    // The number of pages the database holds, which no tree in it can exceed
+    pub(crate) fn page_capacity(&self) -> Result<u64> {
+        self.mem.page_capacity()
+    }
 }
 
 // Shards for `UncommittedPages`, padded to a cache line: the contention being removed is cores
@@ -128,20 +133,30 @@ const UNCOMMITTED_SHARDS: usize = 64;
 #[repr(align(64))]
 struct UncommittedShard(Mutex<PageNumberHashSet>);
 
+// Bits in `UncommittedPages::filter`
+const UNCOMMITTED_FILTER_BITS_LOG2: u32 = 14;
+
 /// The pages a write transaction has allocated since its last commit, which `uncommitted()`
 /// answers from and rollback frees. Every allocation, free and `uncommitted()` check consults it,
 /// and it can never be switched off, so it is sharded by page to keep concurrent writers -- tables
 /// of one transaction may be written from different threads -- off a single lock.
 struct UncommittedPages {
     shards: Vec<UncommittedShard>,
+    // One bit per hash of every page ever inserted, so a clear bit proves a page absent without
+    // taking its shard's lock. Bits are never cleared, which leaves removals and take_all() only
+    // making the filter conservative. Most checks are of clean pages -- a commit checks every
+    // child of every dirty branch -- and while the transaction is small they end here.
+    filter: Box<[AtomicUsize]>,
 }
 
 impl UncommittedPages {
     fn new() -> Self {
+        let filter_words = (1 << UNCOMMITTED_FILTER_BITS_LOG2) / usize::BITS as usize;
         Self {
             shards: (0..UNCOMMITTED_SHARDS)
                 .map(|_| UncommittedShard(Mutex::new(PageNumberHashSet::default())))
                 .collect(),
+            filter: (0..filter_words).map(|_| AtomicUsize::new(0)).collect(),
         }
     }
 
@@ -149,7 +164,24 @@ impl UncommittedPages {
         &self.shards[page.page_index as usize % UNCOMMITTED_SHARDS].0
     }
 
+    // The word and mask of the page's filter bit
+    fn filter_bit(page: PageNumber) -> (usize, usize) {
+        let key = u64::from(page.page_index)
+            | (u64::from(page.region) << 20)
+            | (u64::from(page.page_order) << 59);
+        // Multiplicative hashing: the high bits of the product depend on every bit of the key
+        let hash = key.wrapping_mul(0xf135_7aea_2e62_a9c5) >> (64 - UNCOMMITTED_FILTER_BITS_LOG2);
+        let bit = usize::try_from(hash).unwrap();
+        let word_bits = usize::BITS as usize;
+        (bit / word_bits, 1 << (bit % word_bits))
+    }
+
     fn insert(&self, page: PageNumber) {
+        // Before the page is in a shard, so that whoever can observe it there sees the bit
+        let (word, mask) = Self::filter_bit(page);
+        if self.filter[word].load(Ordering::Acquire) & mask == 0 {
+            self.filter[word].fetch_or(mask, Ordering::AcqRel);
+        }
         assert!(self.shard(page).lock().unwrap().insert(page));
     }
 
@@ -159,6 +191,10 @@ impl UncommittedPages {
     }
 
     fn contains(&self, page: PageNumber) -> bool {
+        let (word, mask) = Self::filter_bit(page);
+        if self.filter[word].load(Ordering::Acquire) & mask == 0 {
+            return false;
+        }
         self.shard(page).lock().unwrap().contains(&page)
     }
 
@@ -713,28 +749,29 @@ impl TransactionalMemory {
             }
         };
         let suffix_range = (Bound::Included(BACKEND_LOCK_RANGE.end), Bound::Unbounded);
+        // The suffix is the active transaction range, where a lock reads as a transaction in
+        // progress. Every shared-mode handle holds the shared writer byte or the shared reader
+        // byte, so a writer first takes the range that starts with those: one that such a handle
+        // refuses then never holds the suffix
         let writer_ranges = [
+            MODE_RANGE,
             suffix_range,
-            (
-                Bound::Excluded(SHARED_WRITER_BYTE),
-                Bound::Excluded(BACKEND_LOCK_RANGE.start),
-            ),
-            (Bound::Unbounded, Bound::Included(SHARED_WRITER_BYTE)),
+            (Bound::Unbounded, Bound::Excluded(SHARED_WRITER_BYTE)),
         ];
-        // A read-only handle leaves the shared writer byte, the other generations' protocol bytes
-        // and the legacy reader byte unlocked, because it queries them below. It takes its own
-        // generation byte first, so that the generation query runs before any range that a writer
-        // of another generation would hold exclusively.
+        // A read-only handle leaves the shared writer byte and the other generations' protocol
+        // bytes unlocked, because it queries them below, and the consistent byte, which only a
+        // writer may hold. It takes its own generation byte first, so that the generation query
+        // runs before any range that a writer of another generation would hold exclusively.
         let read_only_ranges = [
             byte_range(PROTOCOL_GENERATION_BYTE),
             suffix_range,
             (
-                Bound::Excluded(LEGACY_READER_BYTE),
+                Bound::Included(PROTOCOL_GENERATION_BYTES.end),
                 Bound::Excluded(BACKEND_LOCK_RANGE.start),
             ),
             (
                 Bound::Excluded(SHARED_WRITER_BYTE),
-                Bound::Excluded(PROTOCOL_GENERATION_BYTES.start),
+                Bound::Excluded(CONSISTENT_BYTE),
             ),
             (Bound::Unbounded, Bound::Excluded(SHARED_WRITER_BYTE)),
         ];
@@ -771,18 +808,20 @@ impl TransactionalMemory {
             // The generation query runs as soon as this handle's own generation byte is held, so
             // that a writer of another generation is reported as a mismatch rather than as a
             // lock conflict on one of the later ranges.
-            if read_only
-                && taken == 0
-                && (cfg!(feature = "experimental-api-5")
-                    || !storage.query_lock_range(byte_range(LEGACY_READER_BYTE))?)
-                && Self::another_protocol_generation_open(storage)?
-            {
+            if read_only && taken == 0 && Self::another_protocol_generation_open(storage)? {
                 return Err(DatabaseError::LockProtocolMismatch);
+            }
+            // The later ranges hold the active transaction range and the writer byte, where a
+            // shared-mode handle reads a lock as a transaction in progress, so a read-only open
+            // looks for a shared-mode writer before it takes them
+            if read_only && taken == 0 && Self::locked_for_multi_process_writing(storage)? {
+                return Err(DatabaseError::DatabaseAlreadyOpen);
             }
         }
 
         // A multi-writer cohort holds nothing a read-only open's shared locks conflict with, so
-        // the open probes for one, which its own ranges leave uncovered for the purpose
+        // the open probes for one, which its own ranges leave uncovered for the purpose. It probes
+        // again here for one that formed while it took them
         if read_only && Self::locked_for_multi_process_writing(storage)? {
             return Err(DatabaseError::DatabaseAlreadyOpen);
         }
@@ -824,6 +863,11 @@ impl TransactionalMemory {
         }
         if Self::another_protocol_generation_open(storage)? {
             return Err(DatabaseError::LockProtocolMismatch);
+        }
+        // A writer refused by a read-only exclusive-writer handle is refused before it takes the
+        // shared writer byte, which a read-only open beside that handle probes
+        if !read_only && storage.query_lock_range(byte_range(WHOLE_FILE_READER_BYTE))? {
+            return Err(DatabaseError::DatabaseAlreadyOpen);
         }
         let acquired = if read_only {
             storage.try_lock_shared_range(byte_range(SHARED_READER_BYTE))?
@@ -1085,11 +1129,12 @@ impl TransactionalMemory {
             return Ok(());
         }
         let byte = Self::active_transaction_byte(id)?;
-        // Refused only by an exclusive holder, which the caller's shared header hold excludes
+        // Refused only by an exclusive holder. That is never an exclusive writer, which this
+        // handle's own lock bytes exclude. It is an exclusive-writer open of redb 4 in progress,
+        // which takes the range holding these bytes first, and gives it back when those bytes
+        // refuse it
         if !self.storage.try_lock_shared_range(byte_range(byte))? {
-            return Err(StorageError::Corrupted(
-                "another process holds an active transaction byte exclusively".to_string(),
-            ));
+            self.storage.lock_shared_range(byte_range(byte))?;
         }
 
         Ok(())
@@ -1306,32 +1351,6 @@ impl TransactionalMemory {
         assert!(self.allocated_pages.lock().unwrap().insert(page));
     }
 
-    // Only for print_allocated_page_debug(), which the redb 5 API removes
-    #[cfg(debug_assertions)]
-    #[cfg_attr(feature = "experimental-api-5", expect(dead_code))]
-    pub(crate) fn all_allocated_pages(&self) -> Vec<PageNumber> {
-        self.allocated_pages
-            .lock()
-            .unwrap()
-            .iter()
-            .copied()
-            .collect()
-    }
-
-    #[cfg(debug_assertions)]
-    #[cfg_attr(feature = "experimental-api-5", expect(dead_code))]
-    pub(crate) fn debug_check_allocator_consistency(&self) {
-        let state = self.state.lock().unwrap();
-        let allocators = state.allocators();
-        let mut region_pages = vec![vec![]; allocators.region_allocators.len()];
-        for p in self.allocated_pages.lock().unwrap().iter() {
-            region_pages[p.region as usize].push(*p);
-        }
-        for (i, allocator) in allocators.region_allocators.iter().enumerate() {
-            allocator.check_allocated_pages(i.try_into().unwrap(), &region_pages[i]);
-        }
-    }
-
     pub(crate) fn clear_read_cache(&self) {
         self.storage.invalidate_cache_all();
     }
@@ -1437,10 +1456,15 @@ impl TransactionalMemory {
         // Every writer holds the writer byte while it reloads, so transaction ids only move
         // forward, and comparing them says whether the file has moved on. A latched repair
         // syncs whatever the ids say: the pages it leaked are this handle's alone, and the
-        // allocator state the file's latest commit recorded does not include them.
+        // allocator state the file's latest commit recorded does not include them. A peer's
+        // transaction that grew the file and then never committed or cleaned up, because its
+        // process died or a panic dropped it, leaves the ids equal but the file longer than this
+        // handle's layout. Syncing adopts the file's length: growing from the shorter layout would
+        // shrink the file instead.
         if header.primary_slot().transaction_id == self.get_last_durable_transaction_id()?
             && !self.needs_repair()
             && !header.primary_unflushed
+            && self.file_len_matches_layout()?
         {
             return Ok(false);
         }
@@ -2332,6 +2356,18 @@ impl TransactionalMemory {
         self.state.lock().unwrap().header.layout()
     }
 
+    // The number of pages the database holds. A shared reader does not validate the layout, which
+    // the file may also have outgrown since the open read it, so there the file's length bounds
+    // the count.
+    pub(crate) fn page_capacity(&self) -> Result<u64> {
+        let page_size = u64::from(self.page_size);
+        if self.read_only && self.concurrency_mode.is_multi_process_writable() {
+            return Ok(self.storage.raw_file_len()? / page_size);
+        }
+
+        Ok(self.get_layout().usable_bytes() / page_size)
+    }
+
     // Free all pages allocated by the aborted transaction before rolling back growth. Freeing pages
     // also cancels their buffered writes so a later flush cannot re-extend the file.
     pub(crate) fn rollback_growth(&self, initial_layout: DatabaseLayout) -> Result {
@@ -3146,6 +3182,23 @@ mod lock_protocol_test {
         }
     }
 
+    /// A shared reader takes a lock on the consistent byte to mean a live writer, so a read-only
+    /// handle leaves it free. It still keeps every writer out
+    #[test]
+    fn a_read_only_exclusive_writer_handle_leaves_the_consistent_byte_free() {
+        use crate::db::{CONSISTENT_BYTE, byte_range};
+
+        let tmpfile = crate::create_tempfile();
+        let observer = reopen(tmpfile.path());
+        let reader = exclusive_writer(tmpfile.path(), true).unwrap();
+        assert!(!observer.query_lock(byte_range(CONSISTENT_BYTE)).unwrap());
+        assert!(refused(exclusive_writer(tmpfile.path(), false)));
+        for mode in [ConcurrencyMode::SingleWriter, ConcurrencyMode::MultiWriter] {
+            assert!(refused(open(tmpfile.path(), false, mode)), "{mode:?}");
+        }
+        reader.close().unwrap();
+    }
+
     #[test]
     fn a_refused_single_process_open_releases_ranges_on_a_retained_file() {
         use crate::db::{SHARED_WRITER_BYTE, byte_range};
@@ -3183,106 +3236,8 @@ mod lock_protocol_test {
         }
     }
 
-    /// With `older` holding the whole-file lock of redb before 4.3 exclusive, as a writer of
-    /// such a version does, `open` is refused. On Windows that lock covers the query mutex, so
-    /// the open waits for it instead.
-    #[cfg(not(feature = "experimental-api-5"))]
-    fn assert_excluded_by_older_writer(
-        older: &File,
-        open: impl FnOnce() -> Result<PagedCachedFile, DatabaseError> + Send + 'static,
-    ) {
-        older.try_lock().unwrap();
-        #[cfg(not(windows))]
-        {
-            assert!(refused(open()));
-            older.unlock().unwrap();
-        }
-        #[cfg(windows)]
-        {
-            use std::sync::mpsc;
-            use std::time::Duration;
-
-            let (result_tx, result_rx) = mpsc::channel();
-            let worker = std::thread::spawn(move || {
-                result_tx.send(open()).unwrap();
-            });
-            let while_locked = result_rx.recv_timeout(Duration::from_millis(100));
-            older.unlock().unwrap();
-            assert!(matches!(while_locked, Err(mpsc::RecvTimeoutError::Timeout)));
-            result_rx
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap()
-                .unwrap()
-                .close()
-                .unwrap();
-            worker.join().unwrap();
-        }
-    }
-
-    #[cfg(not(feature = "experimental-api-5"))]
-    #[test]
-    fn exclusive_writer_opens_exclude_older_whole_file_writers() {
-        let tmpfile = crate::create_tempfile();
-        let older = reopen(tmpfile.path());
-        for read_only in [false, true] {
-            let storage = exclusive_writer(tmpfile.path(), read_only).unwrap();
-            assert!(matches!(
-                older.try_lock(),
-                Err(std::fs::TryLockError::WouldBlock)
-            ));
-            storage.close().unwrap();
-
-            let path = tmpfile.path().to_owned();
-            assert_excluded_by_older_writer(&older, move || exclusive_writer(&path, read_only));
-        }
-    }
-
-    #[cfg(not(feature = "experimental-api-5"))]
-    #[test]
-    fn each_whole_file_reader_excludes_older_whole_file_writers() {
-        let tmpfile = crate::create_tempfile();
-        let older = reopen(tmpfile.path());
-        let first = exclusive_writer(tmpfile.path(), true).unwrap();
-        let second = exclusive_writer(tmpfile.path(), true).unwrap();
-        first.close().unwrap();
-        assert!(matches!(
-            older.try_lock(),
-            Err(std::fs::TryLockError::WouldBlock)
-        ));
-        second.close().unwrap();
-        older.try_lock().unwrap();
-    }
-
-    /// A shared-mode handle holds the whole-file lock of redb before 4.3 shared, so a writer of
-    /// such a version, which takes it exclusive, is excluded while one is open, and excludes one.
-    /// A reader of 4.0 to 4.2 holds it shared as well, so it is admitted beside a shared-mode
-    /// reader, as it is beside a whole-file reader.
-    #[cfg(not(feature = "experimental-api-5"))]
-    #[test]
-    fn shared_mode_opens_exclude_older_whole_file_writers() {
-        let tmpfile = crate::create_tempfile();
-        let older = reopen(tmpfile.path());
-        for mode in [ConcurrencyMode::SingleWriter, ConcurrencyMode::MultiWriter] {
-            for read_only in [false, true] {
-                let storage = open(tmpfile.path(), read_only, mode).unwrap();
-                assert!(
-                    matches!(older.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
-                    "{mode:?}, read_only={read_only}"
-                );
-                if read_only {
-                    older.try_lock_shared().unwrap();
-                    older.unlock().unwrap();
-                }
-                storage.close().unwrap();
-
-                let path = tmpfile.path().to_owned();
-                assert_excluded_by_older_writer(&older, move || open(&path, read_only, mode));
-            }
-        }
-    }
-
     /// Whether flock and range locks are independent here, as on a local filesystem
-    #[cfg(all(target_os = "linux", feature = "experimental-api-5"))]
+    #[cfg(target_os = "linux")]
     fn flock_is_separate_from_ranges(path: &Path) -> bool {
         use crate::db::{BACKEND_LOCK_RANGE, byte_range};
 
@@ -3297,7 +3252,7 @@ mod lock_protocol_test {
     }
 
     /// An exclusive writer is refused by an older redb's flock, and holds none itself
-    #[cfg(all(target_os = "linux", feature = "experimental-api-5"))]
+    #[cfg(target_os = "linux")]
     #[test]
     fn an_exclusive_writer_open_is_refused_by_an_older_whole_file_lock() {
         let tmpfile = crate::create_tempfile();
@@ -3322,7 +3277,7 @@ mod lock_protocol_test {
     }
 
     /// Only an exclusive writer checks
-    #[cfg(all(target_os = "linux", feature = "experimental-api-5"))]
+    #[cfg(target_os = "linux")]
     #[test]
     fn other_opens_do_not_check_for_a_whole_file_lock() {
         let tmpfile = crate::create_tempfile();
@@ -3433,18 +3388,15 @@ mod lock_protocol_test {
     }
 
     /// Every handle except an exclusive writer holds a shared lock on its own generation byte,
-    /// and on no other generation's byte, nor the legacy reader byte, while it is open. An
-    /// exclusive writer locks the whole range.
+    /// and on no other generation's byte, while it is open. An exclusive writer locks the whole
+    /// range.
     #[test]
     fn a_handle_announces_its_protocol_generation() {
-        use crate::db::{
-            LEGACY_READER_BYTE, PROTOCOL_GENERATION_BYTE, PROTOCOL_GENERATION_BYTES, byte_range,
-        };
+        use crate::db::{PROTOCOL_GENERATION_BYTE, PROTOCOL_GENERATION_BYTES, byte_range};
 
         let tmpfile = crate::create_tempfile();
         let observer = reopen(tmpfile.path());
         let own = byte_range(PROTOCOL_GENERATION_BYTE);
-        let legacy = byte_range(LEGACY_READER_BYTE);
         let others = [
             PROTOCOL_GENERATION_BYTES.start..PROTOCOL_GENERATION_BYTE,
             PROTOCOL_GENERATION_BYTE + 1..PROTOCOL_GENERATION_BYTES.end,
@@ -3467,10 +3419,6 @@ mod lock_protocol_test {
             for range in others.iter().filter(|range| !range.is_empty()) {
                 assert!(!observer.query_lock(range.clone()).unwrap());
             }
-            assert!(
-                !observer.query_lock(legacy).unwrap(),
-                "{mode:?} read_only={read_only}"
-            );
             storage.close().unwrap();
             assert!(!observer.query_lock(own).unwrap());
         }
@@ -3480,7 +3428,6 @@ mod lock_protocol_test {
         for range in others.iter().filter(|range| !range.is_empty()) {
             assert!(observer.query_lock(range.clone()).unwrap());
         }
-        assert!(observer.query_lock(legacy).unwrap());
         writer.close().unwrap();
     }
 
@@ -3569,19 +3516,14 @@ mod lock_protocol_test {
         }
     }
 
-    /// Beside a reader of 4.3 or 4.4, a read-only exclusive-writer handle opens, except under
-    /// `experimental-api-5`, and an exclusive writer is refused. The other modes report a mismatch.
+    /// Beside a reader of 4.3 or 4.4, an exclusive writer is refused, and every read-only open and
+    /// every shared-mode writer reports a mismatch.
     #[test]
     fn opens_beside_a_reader_of_an_older_version() {
         let tmpfile = crate::create_tempfile();
         let older = reopen(tmpfile.path());
         lock_as_older_reader(&older);
-        let reader = exclusive_writer(tmpfile.path(), true);
-        if cfg!(feature = "experimental-api-5") {
-            assert!(mismatched(reader));
-        } else {
-            reader.unwrap().close().unwrap();
-        }
+        assert!(mismatched(exclusive_writer(tmpfile.path(), true)));
         assert!(refused(exclusive_writer(tmpfile.path(), false)));
         for mode in [ConcurrencyMode::SingleWriter, ConcurrencyMode::MultiWriter] {
             for read_only in [false, true] {
@@ -3602,9 +3544,10 @@ mod lock_protocol_test {
 #[cfg(test)]
 mod lock_failure_test {
     use super::TransactionalMemory;
+    use crate::db::MODE_RANGE;
     use crate::db::{
-        BACKEND_LOCK_RANGE, BackendIoError, ConcurrencyMode, FULL_RANGE, LEGACY_READER_BYTE,
-        PROTOCOL_GENERATION_BYTE, PROTOCOL_GENERATION_BYTES, SHARED_WRITER_BYTE, byte_range,
+        BACKEND_LOCK_RANGE, ConcurrencyMode, FULL_RANGE, PROTOCOL_GENERATION_BYTE,
+        PROTOCOL_GENERATION_BYTES, SHARED_WRITER_BYTE, byte_range,
     };
     use crate::sync::Mutex;
     use crate::tree_store::InMemoryBackend;
@@ -3647,8 +3590,6 @@ mod lock_failure_test {
         // The answer to a query of the protocol generation bytes. Every open except an exclusive
         // writer's makes that query first; `querying` answers the queries that follow it.
         generation_querying: Answer,
-        // The answer to a query of the legacy reader byte
-        legacy_reader_querying: Answer,
         held: LockRanges,
         released: LockRanges,
         closed: AtomicBool,
@@ -3749,10 +3690,6 @@ mod lock_failure_test {
             ));
             let held = self.held.lock().unwrap();
             assert!(held.iter().all(|held| !overlaps(*held, (start, end))));
-            if (start, end) == byte_range(LEGACY_READER_BYTE) {
-                assert!(held.contains(&byte_range(PROTOCOL_GENERATION_BYTE)));
-                return self.legacy_reader_querying.result();
-            }
             let generation_bytes = (
                 Bound::Included(PROTOCOL_GENERATION_BYTES.start),
                 Bound::Excluded(PROTOCOL_GENERATION_BYTES.end),
@@ -3765,7 +3702,7 @@ mod lock_failure_test {
             self.querying.result()
         }
 
-        fn close(&self) -> Result<(), BackendIoError> {
+        fn close(&self) -> Result<(), BackendError> {
             assert!(!self.closed.swap(true, Ordering::AcqRel), "closed twice");
             for range in self.held.lock().unwrap().drain(..) {
                 self.released.lock().unwrap().push(range);
@@ -3774,23 +3711,23 @@ mod lock_failure_test {
             Ok(())
         }
 
-        fn len(&self) -> Result<u64, BackendIoError> {
+        fn len(&self) -> Result<u64, BackendError> {
             self.inner.len()
         }
 
-        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendIoError> {
+        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
             self.inner.read(offset, out)
         }
 
-        fn set_len(&self, len: u64) -> Result<(), BackendIoError> {
+        fn set_len(&self, len: u64) -> Result<(), BackendError> {
             self.inner.set_len(len)
         }
 
-        fn sync_data(&self) -> Result<(), BackendIoError> {
+        fn sync_data(&self) -> Result<(), BackendError> {
             self.inner.sync_data()
         }
 
-        fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendIoError> {
+        fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
             self.inner.write(offset, data)
         }
     }
@@ -3817,7 +3754,6 @@ mod lock_failure_test {
                 fail_unlock: false,
                 querying,
                 generation_querying: Answer::Refused,
-                legacy_reader_querying: Answer::Refused,
                 held: Arc::new(Mutex::new(Vec::new())),
                 released: released.clone(),
                 closed: AtomicBool::new(false),
@@ -3829,6 +3765,18 @@ mod lock_failure_test {
     fn storage(taking: Answer, querying: Answer) -> (PagedCachedFile, LockRanges) {
         let (backend, released) = backend(taking, querying);
         (PagedCachedFile::new(Box::new(backend), 4096, 0), released)
+    }
+
+    // In the order an exclusive writer takes them. The range that starts with the shared writer
+    // and shared reader bytes comes before the suffix, so that an open a shared-mode handle
+    // refuses holds no active transaction byte
+    fn exclusive_writer_ranges() -> Vec<(Bound<u64>, Bound<u64>)> {
+        let suffix = (Bound::Included(BACKEND_LOCK_RANGE.end), Bound::Unbounded);
+        vec![
+            MODE_RANGE,
+            suffix,
+            (Bound::Unbounded, Bound::Excluded(SHARED_WRITER_BYTE)),
+        ]
     }
 
     #[test]
@@ -3853,14 +3801,7 @@ mod lock_failure_test {
                 )),
             }
             let expected = if taking == Answer::Acquired {
-                vec![
-                    (Bound::Included(BACKEND_LOCK_RANGE.end), Bound::Unbounded),
-                    (
-                        Bound::Excluded(SHARED_WRITER_BYTE),
-                        Bound::Excluded(BACKEND_LOCK_RANGE.start),
-                    ),
-                    (Bound::Unbounded, Bound::Included(SHARED_WRITER_BYTE)),
-                ]
+                exclusive_writer_ranges()
             } else {
                 vec![]
             };
@@ -3903,21 +3844,19 @@ mod lock_failure_test {
         matches!(result, Err(DatabaseError::LockProtocolMismatch))
     }
 
-    /// The opens that query the protocol generation bytes, as (mode, read-only)
-    const ASKING: [(ConcurrencyMode, bool); 5] = [
-        (ConcurrencyMode::SingleWriter, false),
-        (ConcurrencyMode::SingleWriter, true),
-        (ConcurrencyMode::MultiWriter, false),
-        (ConcurrencyMode::MultiWriter, true),
-        (ConcurrencyMode::ExclusiveWriter, true),
-    ];
-
     /// The shared modes and a read-only exclusive writer announce their own generation, then ask
     /// whether a process of another generation has the database open, and refuse if one does. An
     /// exclusive writer locks the whole generation range instead, so it never asks.
     #[test]
     fn a_process_of_another_protocol_generation_refuses_the_open() {
-        let asking = ASKING;
+        // The opens that query the protocol generation bytes, as (mode, read-only)
+        let asking = [
+            (ConcurrencyMode::SingleWriter, false),
+            (ConcurrencyMode::SingleWriter, true),
+            (ConcurrencyMode::MultiWriter, false),
+            (ConcurrencyMode::MultiWriter, true),
+            (ConcurrencyMode::ExclusiveWriter, true),
+        ];
         for (mode, read_only) in asking {
             for answer in [Answer::Acquired, Answer::Failed] {
                 let (mut backend, released) = backend(Answer::Acquired, Answer::Refused);
@@ -3963,30 +3902,6 @@ mod lock_failure_test {
         TransactionalMemory::lock_for_open(&storage, false, ConcurrencyMode::ExclusiveWriter)
             .unwrap();
         storage.close().unwrap();
-    }
-
-    /// Only a read-only exclusive-writer open queries the legacy reader byte, and skips the
-    /// generation check when it is locked. Under `experimental-api-5` no open queries it.
-    #[test]
-    fn a_locked_legacy_reader_byte_masks_the_generation_bytes_from_a_reader() {
-        for (mode, read_only) in ASKING {
-            for answer in [Answer::Acquired, Answer::Failed] {
-                let (mut backend, _) = backend(Answer::Acquired, Answer::Refused);
-                backend.legacy_reader_querying = answer;
-                backend.generation_querying = Answer::Acquired;
-                let storage = PagedCachedFile::new(Box::new(backend), 4096, 0);
-                let result = TransactionalMemory::lock_for_open(&storage, read_only, mode);
-                if mode != ConcurrencyMode::ExclusiveWriter || cfg!(feature = "experimental-api-5")
-                {
-                    assert!(mismatched(result), "{mode:?} read_only={read_only}");
-                } else if answer == Answer::Acquired {
-                    result.unwrap();
-                } else {
-                    assert!(failed(result));
-                }
-                storage.close().unwrap();
-            }
-        }
     }
 
     #[test]
@@ -4042,14 +3957,7 @@ mod lock_failure_test {
             storage.close().unwrap();
 
             let expected: Vec<(Bound<u64>, Bound<u64>)> = if taking == Answer::Acquired {
-                vec![
-                    (Bound::Included(BACKEND_LOCK_RANGE.end), Bound::Unbounded),
-                    (
-                        Bound::Excluded(SHARED_WRITER_BYTE),
-                        Bound::Excluded(BACKEND_LOCK_RANGE.start),
-                    ),
-                    (Bound::Unbounded, Bound::Included(SHARED_WRITER_BYTE)),
-                ]
+                exclusive_writer_ranges()
             } else {
                 vec![]
             };
@@ -4067,7 +3975,9 @@ mod lock_failure_test {
                     Answer::Unsupported,
                     Answer::Failed,
                 ] {
-                    let (mut backend, released) = backend(answer, Answer::Failed);
+                    // A read-only open queries once its first range is held. A query inside the
+                    // whole-storage lock would fail the backend's check that none overlaps a lock
+                    let (mut backend, released) = backend(answer, Answer::Refused);
                     backend.expected_shared = Some(read_only);
                     backend.partial_answers = Mutex::new(
                         core::iter::repeat_n(Answer::Acquired, partial_count)
@@ -4145,6 +4055,31 @@ mod lock_failure_test {
         assert!(held.lock().unwrap().is_empty());
     }
 
+    /// The lock is still held, so the storage fails from then on. Closing it releases the lock
+    #[test]
+    fn a_failed_unlock_fails_the_storage_until_it_is_closed() {
+        let (mut backend, _) = backend(Answer::Acquired, Answer::Refused);
+        backend.fail_unlock = true;
+        let held = backend.held.clone();
+        let storage = PagedCachedFile::new(Box::new(backend), 4096, 0);
+        let range = byte_range(SHARED_WRITER_BYTE);
+        assert!(storage.try_lock_range(range).unwrap());
+        storage.check_io_errors().unwrap();
+
+        assert!(storage.unlock_range(range).is_err());
+        assert!(matches!(
+            storage.check_io_errors(),
+            Err(StorageError::PreviousIo)
+        ));
+        assert!(matches!(
+            storage.try_lock_shared_range(byte_range(PROTOCOL_GENERATION_BYTE)),
+            Err(StorageError::PreviousIo)
+        ));
+        assert_eq!(*held.lock().unwrap(), [range]);
+        storage.close().unwrap();
+        assert!(held.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn granular_read_only_open_queries_outside_its_locks() {
         open(true, Answer::Acquired, Answer::Refused).unwrap();
@@ -4152,5 +4087,44 @@ mod lock_failure_test {
             open(true, Answer::Acquired, Answer::Acquired),
             Err(DatabaseError::DatabaseAlreadyOpen)
         ));
+    }
+
+    /// A writable open that a read-only exclusive-writer handle refuses holds nothing but its own
+    /// generation byte, so a read-only open beside that handle never sees its locks
+    #[test]
+    fn a_writable_open_refused_by_a_read_only_handle_takes_only_its_generation_byte() {
+        for mode in [ConcurrencyMode::SingleWriter, ConcurrencyMode::MultiWriter] {
+            let (backend, _) = backend(Answer::Acquired, Answer::Acquired);
+            let held = backend.held.clone();
+            let storage = PagedCachedFile::new(Box::new(backend), 4096, 0);
+            assert!(matches!(
+                TransactionalMemory::lock_for_open(&storage, false, mode),
+                Err(DatabaseError::DatabaseAlreadyOpen)
+            ));
+            assert_eq!(
+                *held.lock().unwrap(),
+                [byte_range(PROTOCOL_GENERATION_BYTE)],
+                "{mode:?}"
+            );
+            storage.close().unwrap();
+        }
+    }
+
+    /// A read-only open that a shared-mode writer refuses holds nothing but its own generation
+    /// byte, so the writer's handles never see its locks
+    #[test]
+    fn a_read_only_open_refused_by_a_shared_mode_writer_takes_only_its_generation_byte() {
+        let (backend, _) = backend(Answer::Acquired, Answer::Acquired);
+        let held = backend.held.clone();
+        let storage = PagedCachedFile::new(Box::new(backend), 4096, 0);
+        assert!(matches!(
+            TransactionalMemory::lock_for_open(&storage, true, ConcurrencyMode::ExclusiveWriter),
+            Err(DatabaseError::DatabaseAlreadyOpen)
+        ));
+        assert_eq!(
+            *held.lock().unwrap(),
+            [byte_range(PROTOCOL_GENERATION_BYTE)]
+        );
+        storage.close().unwrap();
     }
 }

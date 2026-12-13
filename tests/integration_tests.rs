@@ -1,34 +1,23 @@
-// Converting into BackendIoError is the identity without experimental-api-5
-#![cfg_attr(not(feature = "experimental-api-5"), allow(clippy::useless_conversion))]
-
 use rand::RngExt;
 use rand::prelude::SliceRandom;
-#[cfg(feature = "experimental-api-5")]
 use redb::KeyRange;
 use redb::backends::{FileBackend, InMemoryBackend};
 use redb::{
-    AccessGuard, Builder, CommitError, CompactionError, Database, Durability, Key, MultimapRange,
-    MultimapTableDefinition, MultimapValue, Range, ReadableDatabase, ReadableTable,
-    ReadableTableMetadata, SetDurabilityError, StorageBackend, TableDefinition, TableStats,
-    TransactionError, Value, WriteTransaction,
+    AccessGuard, AccessGuardMut, BackendError, Builder, CommitError, CompactionError,
+    CompactionMode, Database, Durability, Key, MultimapRange, MultimapTableDefinition,
+    MultimapValue, Range, ReadableDatabase, ReadableTable, ReadableTableMetadata,
+    SetDurabilityError, StorageBackend, TableDefinition, TableStats, TransactionError, Value,
+    WriteTransaction,
 };
 use redb::{DatabaseError, ReadableMultimapTable, SavepointError, StorageError, TableError};
 use std::borrow::Borrow;
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::marker::PhantomData;
-#[cfg(not(feature = "experimental-api-5"))]
-use std::ops::RangeBounds;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
 use std::thread;
 use std::time::Duration;
-
-// The error type of StorageBackend's I/O methods
-#[cfg(feature = "experimental-api-5")]
-type BackendIoError = redb::BackendError;
-#[cfg(not(feature = "experimental-api-5"))]
-type BackendIoError = std::io::Error;
 
 const ELEMENTS: usize = 100;
 const PAGE_REUSE_VALUE_LEN: usize = 512 * 1024;
@@ -40,18 +29,6 @@ const SLICE_TABLE2: TableDefinition<&[u8], &[u8]> = TableDefinition::new("slice2
 const STR_TABLE: TableDefinition<&str, &str> = TableDefinition::new("x");
 const U64_TABLE: TableDefinition<u64, u64> = TableDefinition::new("u64");
 
-// Bridges extract_if(), which takes a range under experimental-api-5, so that these tests cover both
-// configurations
-macro_rules! extract_all_if {
-    ($table:expr, $predicate:expr) => {{
-        #[cfg(feature = "experimental-api-5")]
-        let extracted = $table.extract_if(.., $predicate);
-        #[cfg(not(feature = "experimental-api-5"))]
-        let extracted = $table.extract_if($predicate);
-        extracted
-    }};
-}
-
 fn create_tempfile() -> tempfile::NamedTempFile {
     if cfg!(target_os = "wasi") {
         tempfile::NamedTempFile::new_in("/tmp").unwrap()
@@ -60,14 +37,8 @@ fn create_tempfile() -> tempfile::NamedTempFile {
     }
 }
 
-#[cfg(feature = "experimental-api-5")]
 fn file_backend(file: fs::File) -> FileBackend {
     FileBackend::new(file)
-}
-
-#[cfg(not(feature = "experimental-api-5"))]
-fn file_backend(file: fs::File) -> FileBackend {
-    FileBackend::new(file).unwrap()
 }
 
 #[derive(Debug)]
@@ -135,28 +106,28 @@ struct BlockingSyncBackend {
 }
 
 impl StorageBackend for BlockingSyncBackend {
-    fn len(&self) -> Result<u64, BackendIoError> {
+    fn len(&self) -> Result<u64, BackendError> {
         self.inner.len()
     }
 
-    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendIoError> {
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
         self.inner.read(offset, out)
     }
 
-    fn set_len(&self, len: u64) -> Result<(), BackendIoError> {
+    fn set_len(&self, len: u64) -> Result<(), BackendError> {
         self.inner.set_len(len)
     }
 
-    fn sync_data(&self) -> Result<(), BackendIoError> {
+    fn sync_data(&self) -> Result<(), BackendError> {
         self.state.maybe_block();
         self.inner.sync_data()
     }
 
-    fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendIoError> {
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
         self.inner.write(offset, data)
     }
 
-    fn close(&self) -> Result<(), BackendIoError> {
+    fn close(&self) -> Result<(), BackendError> {
         self.inner.close()
     }
 }
@@ -167,11 +138,11 @@ struct SharedInMemoryBackend {
 }
 
 impl StorageBackend for SharedInMemoryBackend {
-    fn len(&self) -> Result<u64, BackendIoError> {
+    fn len(&self) -> Result<u64, BackendError> {
         Ok(self.inner.read().unwrap().len() as u64)
     }
 
-    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendIoError> {
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
         let offset = usize::try_from(offset).unwrap();
         let end = offset + out.len();
         let guard = self.inner.read().unwrap();
@@ -183,7 +154,7 @@ impl StorageBackend for SharedInMemoryBackend {
         Ok(())
     }
 
-    fn set_len(&self, len: u64) -> Result<(), BackendIoError> {
+    fn set_len(&self, len: u64) -> Result<(), BackendError> {
         self.inner
             .write()
             .unwrap()
@@ -191,11 +162,11 @@ impl StorageBackend for SharedInMemoryBackend {
         Ok(())
     }
 
-    fn sync_data(&self) -> Result<(), BackendIoError> {
+    fn sync_data(&self) -> Result<(), BackendError> {
         Ok(())
     }
 
-    fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendIoError> {
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
         let offset = usize::try_from(offset).unwrap();
         let end = offset + data.len();
         let mut guard = self.inner.write().unwrap();
@@ -215,23 +186,23 @@ struct WriteCountingBackend {
 }
 
 impl StorageBackend for WriteCountingBackend {
-    fn len(&self) -> Result<u64, BackendIoError> {
+    fn len(&self) -> Result<u64, BackendError> {
         self.inner.len()
     }
 
-    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendIoError> {
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
         self.inner.read(offset, out)
     }
 
-    fn set_len(&self, len: u64) -> Result<(), BackendIoError> {
+    fn set_len(&self, len: u64) -> Result<(), BackendError> {
         self.inner.set_len(len)
     }
 
-    fn sync_data(&self) -> Result<(), BackendIoError> {
+    fn sync_data(&self) -> Result<(), BackendError> {
         self.inner.sync_data()
     }
 
-    fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendIoError> {
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
         self.writes.fetch_add(1, Ordering::SeqCst);
         self.inner.write(offset, data)
     }
@@ -256,6 +227,7 @@ fn random_data(count: usize, key_size: usize, value_size: usize) -> Vec<(Vec<u8>
 struct FailingBackend {
     inner: FileBackend,
     fail_reads: Arc<AtomicBool>,
+    fail_growth: Arc<AtomicBool>,
     fail_syncs: Arc<AtomicBool>,
     syncs_left: Arc<AtomicU64>,
 }
@@ -265,6 +237,7 @@ impl FailingBackend {
         Self {
             inner: backend,
             fail_reads: Arc::new(AtomicBool::new(false)),
+            fail_growth: Arc::new(AtomicBool::new(false)),
             fail_syncs: Arc::new(AtomicBool::new(false)),
             syncs_left: Arc::new(AtomicU64::new(u64::MAX)),
         }
@@ -272,22 +245,25 @@ impl FailingBackend {
 }
 
 impl StorageBackend for FailingBackend {
-    fn len(&self) -> Result<u64, BackendIoError> {
+    fn len(&self) -> Result<u64, BackendError> {
         self.inner.len()
     }
 
-    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendIoError> {
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
         if self.fail_reads.load(Ordering::SeqCst) {
             return Err(std::io::Error::from(ErrorKind::Other).into());
         }
         self.inner.read(offset, out)
     }
 
-    fn set_len(&self, len: u64) -> Result<(), BackendIoError> {
+    fn set_len(&self, len: u64) -> Result<(), BackendError> {
+        if self.fail_growth.load(Ordering::SeqCst) && len > self.inner.len()? {
+            return Err(std::io::Error::from(ErrorKind::Other).into());
+        }
         self.inner.set_len(len)
     }
 
-    fn sync_data(&self) -> Result<(), BackendIoError> {
+    fn sync_data(&self) -> Result<(), BackendError> {
         let exhausted = self
             .syncs_left
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
@@ -300,9 +276,50 @@ impl StorageBackend for FailingBackend {
         self.inner.sync_data()
     }
 
-    fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendIoError> {
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
         self.inner.write(offset, data)
     }
+}
+
+#[test]
+fn get_mut_growth_io_error_preserves_guard() {
+    let tmpfile = create_tempfile();
+    let backend = FailingBackend::new(file_backend(tmpfile.reopen().unwrap()));
+    let fail_growth = backend.fail_growth.clone();
+    let db = Database::builder().create_with_backend(backend).unwrap();
+    let tx = db.begin_write().unwrap();
+    tx.open_table(STR_TABLE)
+        .unwrap()
+        .insert("key", "old")
+        .unwrap();
+    tx.commit().unwrap();
+
+    let tx = db.begin_write().unwrap();
+    {
+        let mut table = tx.open_table(STR_TABLE).unwrap();
+        let mut guard = table.get_mut("key").unwrap().unwrap();
+        fail_growth.store(true, Ordering::SeqCst);
+        let too_big_for_file = "x".repeat(16 * 1024 * 1024);
+        assert!(guard.insert(too_big_for_file.as_str()).is_err());
+        assert_eq!(guard.value(), "old");
+        assert!(guard.insert(too_big_for_file.as_str()).is_err());
+        assert_eq!(guard.value(), "old");
+    }
+    drop(tx);
+    drop(db);
+
+    let mut db = Database::open(tmpfile.path()).unwrap();
+    assert!(db.check_integrity().unwrap());
+    let tx = db.begin_read().unwrap();
+    assert_eq!(
+        tx.open_table(STR_TABLE)
+            .unwrap()
+            .get("key")
+            .unwrap()
+            .unwrap()
+            .value(),
+        "old"
+    );
 }
 
 #[test]
@@ -324,6 +341,88 @@ fn previous_io_error() {
         db.begin_write().err().unwrap(),
         TransactionError::Storage(StorageError::PreviousIo)
     ));
+}
+
+// An in-memory backend whose writes panic while the flag is set
+#[cfg(panic = "unwind")]
+#[derive(Debug)]
+struct PanickingBackend {
+    inner: SharedInMemoryBackend,
+    panic_writes: Arc<AtomicBool>,
+}
+
+#[cfg(panic = "unwind")]
+impl StorageBackend for PanickingBackend {
+    fn len(&self) -> Result<u64, BackendError> {
+        self.inner.len()
+    }
+
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
+        self.inner.read(offset, out)
+    }
+
+    fn set_len(&self, len: u64) -> Result<(), BackendError> {
+        self.inner.set_len(len)
+    }
+
+    fn sync_data(&self) -> Result<(), BackendError> {
+        self.inner.sync_data()
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
+        assert!(!self.panic_writes.load(Ordering::SeqCst), "backend panic");
+        self.inner.write(offset, data)
+    }
+}
+
+// A panic while part of the write buffer is locked may lose buffered pages. It surfaces as that
+// panic, and fails the storage so that nothing is committed afterwards
+#[cfg(panic = "unwind")]
+#[test]
+fn panic_in_write_buffer_fails_storage() {
+    let storage = SharedInMemoryBackend::default();
+    let panic_writes = Arc::new(AtomicBool::new(false));
+    let backend = PanickingBackend {
+        inner: storage.clone(),
+        panic_writes: panic_writes.clone(),
+    };
+    // Zero cache, so that dirty pages are written to the backend as they are buffered
+    let db = Builder::new()
+        .set_cache_size(0)
+        .create_with_backend(backend)
+        .unwrap();
+
+    let txn = db.begin_write().unwrap();
+    {
+        let mut table = txn.open_table(U64_TABLE).unwrap();
+        table.insert(&0, &0).unwrap();
+    }
+    txn.commit().unwrap();
+
+    let txn = db.begin_write().unwrap();
+    panic_writes.store(true, Ordering::SeqCst);
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut table = txn.open_table(U64_TABLE).unwrap();
+        for i in 1..10_000u64 {
+            table.insert(&i, &i).unwrap();
+        }
+    }))
+    .err()
+    .unwrap();
+    assert_eq!(*panic.downcast_ref::<&str>().unwrap(), "backend panic");
+    panic_writes.store(false, Ordering::SeqCst);
+    drop(txn);
+
+    assert!(matches!(
+        db.begin_write().err().unwrap(),
+        TransactionError::Storage(StorageError::PreviousIo)
+    ));
+    drop(db);
+
+    let db = Database::builder().create_with_backend(storage).unwrap();
+    let table = db.begin_read().unwrap().open_table(U64_TABLE).unwrap();
+    assert_eq!(table.len().unwrap(), 1);
+    assert_eq!(table.get(&0).unwrap().unwrap().value(), 0);
 }
 
 #[test]
@@ -560,7 +659,7 @@ fn extract_if_error_latches() {
     let txn = db.begin_write().unwrap();
     {
         let mut table = txn.open_table(U64_TABLE).unwrap();
-        let mut iter = extract_all_if!(table, |_, _| true).unwrap();
+        let mut iter = table.extract_if(.., |_, _| true).unwrap();
         assert!(iter.next().unwrap().is_ok());
         fail_reads.store(true, Ordering::SeqCst);
         // The current leaf may drain from memory before a read is needed.
@@ -610,7 +709,7 @@ fn extract_if_error_commit_reports_storage_failure() {
         fail_reads.store(true, Ordering::SeqCst);
         // The predicate never matches, so no removals are pending when the
         // read error surfaces and finalization succeeds without I/O.
-        let mut iter = extract_all_if!(table, |_, _| false).unwrap();
+        let mut iter = table.extract_if(.., |_, _| false).unwrap();
         assert!(iter.next().unwrap().is_err());
         fail_reads.store(false, Ordering::SeqCst);
     }
@@ -618,6 +717,42 @@ fn extract_if_error_commit_reports_storage_failure() {
     assert!(matches!(
         err,
         CommitError::Storage(StorageError::PreviousIo)
+    ));
+}
+
+// As above, for a panic that also poisons the transaction's tables lock. Dropping the
+// transaction during the unwind must not panic on that lock, which would abort the process
+#[cfg(panic = "unwind")]
+#[test]
+fn panic_in_open_table_fails_storage() {
+    let storage = SharedInMemoryBackend::default();
+    let panic_writes = Arc::new(AtomicBool::new(false));
+    let backend = PanickingBackend {
+        inner: storage.clone(),
+        panic_writes: panic_writes.clone(),
+    };
+    let db = Builder::new()
+        .set_cache_size(0)
+        .create_with_backend(backend)
+        .unwrap();
+
+    let txn = db.begin_write().unwrap();
+    panic_writes.store(true, Ordering::SeqCst);
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        for i in 0..10_000 {
+            let name = format!("table{i}");
+            let definition: TableDefinition<u64, u64> = TableDefinition::new(&name);
+            txn.open_table(definition).unwrap();
+        }
+    }))
+    .err()
+    .unwrap();
+    assert_eq!(*panic.downcast_ref::<&str>().unwrap(), "backend panic");
+    panic_writes.store(false, Ordering::SeqCst);
+
+    assert!(matches!(
+        db.begin_write().err().unwrap(),
+        TransactionError::Storage(StorageError::PreviousIo)
     ));
 }
 
@@ -664,36 +799,36 @@ fn close_called_exactly_once_on_shutdown_io_error() {
     }
 
     impl StorageBackend for FaultBackend {
-        fn len(&self) -> Result<u64, BackendIoError> {
+        fn len(&self) -> Result<u64, BackendError> {
             self.inner.len()
         }
 
-        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendIoError> {
+        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
             self.inner.read(offset, out)
         }
 
-        fn set_len(&self, len: u64) -> Result<(), BackendIoError> {
+        fn set_len(&self, len: u64) -> Result<(), BackendError> {
             if self.should_fail() {
                 return Err(std::io::Error::other("injected fault").into());
             }
             self.inner.set_len(len)
         }
 
-        fn sync_data(&self) -> Result<(), BackendIoError> {
+        fn sync_data(&self) -> Result<(), BackendError> {
             if self.should_fail() {
                 return Err(std::io::Error::other("injected fault").into());
             }
             self.inner.sync_data()
         }
 
-        fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendIoError> {
+        fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
             if self.should_fail() {
                 return Err(std::io::Error::other("injected fault").into());
             }
             self.inner.write(offset, data)
         }
 
-        fn close(&self) -> Result<(), BackendIoError> {
+        fn close(&self) -> Result<(), BackendError> {
             self.close_calls.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
@@ -749,32 +884,32 @@ fn close_called_exactly_once_when_open_fails() {
     }
 
     impl StorageBackend for CountingBackend {
-        fn len(&self) -> Result<u64, BackendIoError> {
+        fn len(&self) -> Result<u64, BackendError> {
             if self.len_fails {
                 return Err(std::io::Error::other("injected fault").into());
             }
             Ok(self.data.len() as u64)
         }
 
-        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendIoError> {
+        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
             let start = usize::try_from(offset).unwrap();
             out.copy_from_slice(&self.data[start..start + out.len()]);
             Ok(())
         }
 
-        fn set_len(&self, _len: u64) -> Result<(), BackendIoError> {
+        fn set_len(&self, _len: u64) -> Result<(), BackendError> {
             Ok(())
         }
 
-        fn sync_data(&self) -> Result<(), BackendIoError> {
+        fn sync_data(&self) -> Result<(), BackendError> {
             Ok(())
         }
 
-        fn write(&self, _offset: u64, _data: &[u8]) -> Result<(), BackendIoError> {
+        fn write(&self, _offset: u64, _data: &[u8]) -> Result<(), BackendError> {
             Ok(())
         }
 
-        fn close(&self) -> Result<(), BackendIoError> {
+        fn close(&self) -> Result<(), BackendError> {
             self.close_calls.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
@@ -1734,7 +1869,7 @@ fn small_db_is_small_file() {
     drop(table);
     wtx.commit().unwrap();
 
-    db.compact().unwrap();
+    db.compact(CompactionMode::Balanced).unwrap();
 
     drop(db);
     let metadata = tmpfile.as_file().metadata().unwrap();
@@ -2877,7 +3012,7 @@ fn regression21() {
 
     write_tx.commit().unwrap();
     assert!(matches!(
-        db.compact().unwrap_err(),
+        db.compact(CompactionMode::Balanced).unwrap_err(),
         CompactionError::TransactionInProgress
     ));
     drop(read_tx);
@@ -4057,7 +4192,7 @@ fn compaction() {
     let file_size = tmpfile.as_file().metadata().unwrap().len();
     let mut db = Database::open(tmpfile.path()).unwrap();
 
-    assert!(db.compact().unwrap());
+    assert!(db.compact(CompactionMode::Balanced).unwrap());
     drop(db);
     let file_size2 = tmpfile.as_file().metadata().unwrap().len();
     assert!(file_size2 < file_size);
@@ -4078,7 +4213,7 @@ fn compact_after_non_durable_commit() {
     txn.commit().unwrap();
 
     // The pending non-durable root pins its durable ancestor internally.
-    db.compact().unwrap();
+    db.compact(CompactionMode::Balanced).unwrap();
 }
 
 #[test]
@@ -4106,7 +4241,7 @@ fn compact_after_post_commit_page_reuse() {
     }
     txn.commit().unwrap();
 
-    db.compact().unwrap();
+    db.compact(CompactionMode::Balanced).unwrap();
 }
 
 // Regression test for https://github.com/cberner/redb/issues/1165: a packed
@@ -4136,7 +4271,7 @@ fn compact_does_not_grow_file() {
 
     {
         let mut db = Database::open(tmpfile.path()).unwrap();
-        db.compact().unwrap();
+        db.compact(CompactionMode::Balanced).unwrap();
     }
 
     let after = tmpfile.as_file().metadata().unwrap().len();
@@ -4144,6 +4279,607 @@ fn compact_does_not_grow_file() {
         after <= before,
         "compact() grew the file from {before} -> {after} bytes"
     );
+}
+
+// Regression test for https://github.com/cberner/redb/issues/1707: values larger than a page,
+// each with small pages left in the free space below it that it needed whole.
+#[test]
+fn compact_moves_small_pages_out_of_the_way_of_large_ones() {
+    const SMALL: TableDefinition<u64, &[u8]> = TableDefinition::new("small");
+    const LARGE: TableDefinition<u64, &[u8]> = TableDefinition::new("large");
+    const LARGE_VALUES: u64 = 10;
+    const ROWS_PER_ROUND: u64 = 50;
+
+    let small_value = vec![7u8; 900];
+    let large_value = vec![9u8; 130 * 1024];
+
+    for mode in [CompactionMode::Balanced, CompactionMode::Maximum] {
+        let tmpfile = create_tempfile();
+        let mut db = Database::create(tmpfile.path()).unwrap();
+
+        // A queue of small rows, appended to and removed from its oldest end, with a large value
+        // rewritten every third commit
+        let (mut next, mut oldest) = (0, 0);
+        for round in 0..150 {
+            let txn = db.begin_write().unwrap();
+            {
+                let mut small = txn.open_table(SMALL).unwrap();
+                for _ in 0..ROWS_PER_ROUND {
+                    small.insert(&next, small_value.as_slice()).unwrap();
+                    next += 1;
+                }
+                if round >= 20 {
+                    for _ in 0..ROWS_PER_ROUND {
+                        small.remove(&oldest).unwrap();
+                        oldest += 1;
+                    }
+                }
+                if round % 3 == 0 {
+                    let mut large = txn.open_table(LARGE).unwrap();
+                    large
+                        .insert(&(round % (3 * LARGE_VALUES)), large_value.as_slice())
+                        .unwrap();
+                }
+            }
+            txn.commit().unwrap();
+        }
+        // Remove nearly all of the queue
+        let txn = db.begin_write().unwrap();
+        {
+            let mut small = txn.open_table(SMALL).unwrap();
+            while oldest < next - ROWS_PER_ROUND {
+                small.remove(&oldest).unwrap();
+                oldest += 1;
+            }
+        }
+        txn.commit().unwrap();
+
+        assert!(db.compact(mode).unwrap());
+        assert!(!db.compact(mode).unwrap());
+
+        let txn = db.begin_write().unwrap();
+        let stats = txn.stats().unwrap();
+        txn.abort().unwrap();
+        let page_size = stats.page_size() as u64;
+        let allocated = stats.allocated_pages() * page_size;
+        let file_size = tmpfile.as_file().metadata().unwrap().len();
+        // What is left free is less than the pages of one large value, and the file's header
+        let large_pages = (large_value.len() as u64 / page_size + 1).next_power_of_two();
+        assert!(
+            file_size <= allocated + (large_pages + 1) * page_size,
+            "{mode:?}: {file_size} byte file for {allocated} allocated bytes"
+        );
+
+        let txn = db.begin_read().unwrap();
+        let small = txn.open_table(SMALL).unwrap();
+        assert_eq!(small.len().unwrap(), ROWS_PER_ROUND);
+        for row in small.iter().unwrap() {
+            let (key, value) = row.unwrap();
+            assert!((oldest..next).contains(&key.value()));
+            assert_eq!(value.value(), small_value.as_slice());
+        }
+        let large = txn.open_table(LARGE).unwrap();
+        assert_eq!(large.len().unwrap(), LARGE_VALUES);
+        for row in large.iter().unwrap() {
+            assert_eq!(row.unwrap().1.value(), large_value.as_slice());
+        }
+    }
+}
+
+mod maximum_compaction {
+    use super::create_tempfile;
+    use redb::{
+        CompactionError, CompactionMode, Database, MultimapTableDefinition, ReadableDatabase,
+        ReadableMultimapTable, ReadableTable, ReadableTableMetadata, TableDefinition,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::Path;
+
+    // Deterministic, so that a failure reproduces
+    struct XorShift(u64);
+
+    impl XorShift {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn bytes(&mut self, len: usize) -> Vec<u8> {
+            (0..len).map(|_| self.next() as u8).collect()
+        }
+    }
+
+    fn file_len(path: &Path) -> u64 {
+        std::fs::metadata(path).unwrap().len()
+    }
+
+    fn leaf_pages(db: &Database) -> u64 {
+        let txn = db.begin_write().unwrap();
+        let pages = txn.stats().unwrap().leaf_pages();
+        txn.abort().unwrap();
+        pages
+    }
+
+    // The pages allocated beyond one for each leaf and branch, which are those of the leaves and
+    // branches that are larger than a page, and a few that hold no table
+    fn pages_of_large_nodes(db: &Database) -> u64 {
+        let txn = db.begin_write().unwrap();
+        let stats = txn.stats().unwrap();
+        txn.abort().unwrap();
+        stats.allocated_pages() - stats.leaf_pages() - stats.branch_pages()
+    }
+
+    fn branch_pages(db: &Database) -> u64 {
+        let txn = db.begin_write().unwrap();
+        let pages = txn.stats().unwrap().branch_pages();
+        txn.abort().unwrap();
+        pages
+    }
+
+    fn check_table(
+        db: &Database,
+        definition: TableDefinition<&[u8], &[u8]>,
+        expected: &BTreeMap<Vec<u8>, Vec<u8>>,
+    ) {
+        let txn = db.begin_read().unwrap();
+        let table = txn.open_table(definition).unwrap();
+        assert_eq!(table.len().unwrap(), expected.len() as u64);
+        let mut entries = table.range(..).unwrap();
+        for (key, value) in expected {
+            let (stored_key, stored_value) = entries.next().unwrap().unwrap();
+            assert_eq!(stored_key.value(), key.as_slice());
+            assert_eq!(stored_value.value(), value.as_slice());
+        }
+        assert!(entries.next().is_none());
+        // Lookups descend by the branch keys, which iteration does not
+        for (key, value) in expected {
+            assert_eq!(
+                table.get(key.as_slice()).unwrap().unwrap().value(),
+                value.as_slice()
+            );
+        }
+    }
+
+    // Random inserts leave pages partially filled, which a balanced compaction cannot reclaim
+    #[test]
+    fn packs_partially_filled_pages() {
+        let tmpfile = create_tempfile();
+        let mut db = Database::create(tmpfile.path()).unwrap();
+        let definition: TableDefinition<&[u8], &[u8]> = TableDefinition::new("x");
+        let mut rng = XorShift(1);
+        let mut expected = BTreeMap::new();
+
+        let txn = db.begin_write().unwrap();
+        {
+            let mut table = txn.open_table(definition).unwrap();
+            for _ in 0..20_000 {
+                let key = rng.bytes(24);
+                let value = rng.bytes(150);
+                table.insert(key.as_slice(), value.as_slice()).unwrap();
+                expected.insert(key, value);
+            }
+        }
+        txn.commit().unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut table = txn.open_table(definition).unwrap();
+            let keys: Vec<Vec<u8>> = expected.keys().cloned().collect();
+            for key in keys {
+                if rng.next().is_multiple_of(2) {
+                    table.remove(key.as_slice()).unwrap();
+                    expected.remove(&key);
+                }
+            }
+        }
+        txn.commit().unwrap();
+
+        db.compact(CompactionMode::Balanced).unwrap();
+        let balanced_len = file_len(tmpfile.path());
+        let balanced_leaves = leaf_pages(&db);
+        let balanced_branches = branch_pages(&db);
+
+        assert!(db.compact(CompactionMode::Maximum).unwrap());
+        let maximum_len = file_len(tmpfile.path());
+        let maximum_leaves = leaf_pages(&db);
+        let maximum_branches = branch_pages(&db);
+        assert!(
+            maximum_len < balanced_len,
+            "{maximum_len} >= {balanced_len}"
+        );
+        assert!(
+            maximum_leaves < balanced_leaves,
+            "{maximum_leaves} >= {balanced_leaves}"
+        );
+        // The branches left with fewer leaves are merged
+        assert!(
+            maximum_branches < balanced_branches,
+            "{maximum_branches} >= {balanced_branches}"
+        );
+        check_table(&db, definition, &expected);
+        assert!(db.check_integrity().unwrap());
+
+        // Nothing is left to pack
+        assert!(!db.compact(CompactionMode::Maximum).unwrap());
+        assert_eq!(file_len(tmpfile.path()), maximum_len);
+
+        // The packed tree takes writes, which split its full pages
+        let txn = db.begin_write().unwrap();
+        {
+            let mut table = txn.open_table(definition).unwrap();
+            for _ in 0..2_000 {
+                let key = rng.bytes(24);
+                let value = rng.bytes(150);
+                table.insert(key.as_slice(), value.as_slice()).unwrap();
+                expected.insert(key, value);
+            }
+            let keys: Vec<Vec<u8>> = expected.keys().step_by(3).cloned().collect();
+            for key in keys {
+                table.remove(key.as_slice()).unwrap();
+                expected.remove(&key);
+            }
+        }
+        txn.commit().unwrap();
+        check_table(&db, definition, &expected);
+        assert!(db.check_integrity().unwrap());
+
+        drop(db);
+        let db = Database::open(tmpfile.path()).unwrap();
+        check_table(&db, definition, &expected);
+    }
+
+    // A leaf that ends where no leaf did needs the whole key of its last pair in the branch above
+    // it, where the keys of byte strings are otherwise shortened. Keys this long would swell the
+    // branch to many pages, so its leaves are left as they are instead
+    #[test]
+    fn long_keys_do_not_swell_a_branch() {
+        let tmpfile = create_tempfile();
+        let mut db = Database::create(tmpfile.path()).unwrap();
+        let definition: TableDefinition<&[u8], &[u8]> = TableDefinition::new("x");
+        let mut rng = XorShift(7);
+        let mut expected = BTreeMap::new();
+
+        let txn = db.begin_write().unwrap();
+        {
+            let mut table = txn.open_table(definition).unwrap();
+            for _ in 0..4_000 {
+                let key = rng.bytes(1900);
+                let value = rng.bytes(10);
+                table.insert(key.as_slice(), value.as_slice()).unwrap();
+                expected.insert(key, value);
+            }
+            let keys: Vec<Vec<u8>> = expected.keys().cloned().collect();
+            for key in keys {
+                if rng.next().is_multiple_of(10) {
+                    table.remove(key.as_slice()).unwrap();
+                    expected.remove(&key);
+                }
+            }
+        }
+        txn.commit().unwrap();
+
+        db.compact(CompactionMode::Balanced).unwrap();
+        let balanced_len = file_len(tmpfile.path());
+        let balanced_large = pages_of_large_nodes(&db);
+        db.compact(CompactionMode::Maximum).unwrap();
+        let maximum_len = file_len(tmpfile.path());
+        assert!(
+            maximum_len <= balanced_len,
+            "{maximum_len} > {balanced_len}"
+        );
+        // No branch has grown past the four pages that it may
+        assert!(pages_of_large_nodes(&db) <= balanced_large + 3 * branch_pages(&db));
+        check_table(&db, definition, &expected);
+        assert!(db.check_integrity().unwrap());
+    }
+
+    // Values of a page or more are kept in leaves of their own, of a larger order
+    #[test]
+    fn packs_mixed_value_sizes() {
+        let tmpfile = create_tempfile();
+        let mut db = Database::create(tmpfile.path()).unwrap();
+        let definition: TableDefinition<&[u8], &[u8]> = TableDefinition::new("x");
+        let mut rng = XorShift(2);
+        let mut expected = BTreeMap::new();
+
+        let txn = db.begin_write().unwrap();
+        {
+            let mut table = txn.open_table(definition).unwrap();
+            for i in 0..3_000 {
+                let key_len = 1 + (rng.next() % 40) as usize;
+                let key = rng.bytes(key_len);
+                let value_len = if i % 50 == 0 {
+                    4096 + (rng.next() % 12_000) as usize
+                } else {
+                    (rng.next() % 600) as usize
+                };
+                let value = rng.bytes(value_len);
+                table.insert(key.as_slice(), value.as_slice()).unwrap();
+                expected.insert(key, value);
+            }
+        }
+        txn.commit().unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut table = txn.open_table(definition).unwrap();
+            let keys: Vec<Vec<u8>> = expected.keys().cloned().collect();
+            for key in keys {
+                if !rng.next().is_multiple_of(3) {
+                    table.remove(key.as_slice()).unwrap();
+                    expected.remove(&key);
+                }
+            }
+        }
+        txn.commit().unwrap();
+
+        db.compact(CompactionMode::Balanced).unwrap();
+        let balanced_len = file_len(tmpfile.path());
+        assert!(db.compact(CompactionMode::Maximum).unwrap());
+        assert!(file_len(tmpfile.path()) <= balanced_len);
+        check_table(&db, definition, &expected);
+        assert!(db.check_integrity().unwrap());
+    }
+
+    #[test]
+    fn packs_fixed_width_tables() {
+        let tmpfile = create_tempfile();
+        let mut db = Database::create(tmpfile.path()).unwrap();
+        let definition: TableDefinition<u64, u64> = TableDefinition::new("x");
+        let mut rng = XorShift(3);
+        let mut expected = BTreeMap::new();
+
+        let txn = db.begin_write().unwrap();
+        {
+            let mut table = txn.open_table(definition).unwrap();
+            for _ in 0..100_000 {
+                let key = rng.next();
+                let value = rng.next();
+                table.insert(key, value).unwrap();
+                expected.insert(key, value);
+            }
+            let keys: Vec<u64> = expected.keys().copied().collect();
+            for key in keys {
+                if !rng.next().is_multiple_of(3) {
+                    table.remove(key).unwrap();
+                    expected.remove(&key);
+                }
+            }
+        }
+        txn.commit().unwrap();
+
+        db.compact(CompactionMode::Balanced).unwrap();
+        let balanced_leaves = leaf_pages(&db);
+        assert!(db.compact(CompactionMode::Maximum).unwrap());
+        assert!(leaf_pages(&db) < balanced_leaves);
+        assert!(db.check_integrity().unwrap());
+
+        let txn = db.begin_read().unwrap();
+        let table = txn.open_table(definition).unwrap();
+        let stored: Vec<(u64, u64)> = table
+            .iter()
+            .unwrap()
+            .map(|entry| {
+                let (key, value) = entry.unwrap();
+                (key.value(), value.value())
+            })
+            .collect();
+        let expected: Vec<(u64, u64)> = expected.into_iter().collect();
+        assert_eq!(stored, expected);
+    }
+
+    // Values that do not fit inline are kept in a subtree of their key, which is packed too
+    #[test]
+    fn packs_multimap_tables_and_subtrees() {
+        let tmpfile = create_tempfile();
+        let mut db = Database::create(tmpfile.path()).unwrap();
+        let definition: MultimapTableDefinition<u64, &[u8]> = MultimapTableDefinition::new("x");
+        let mut rng = XorShift(4);
+        let mut expected: BTreeMap<u64, BTreeSet<Vec<u8>>> = BTreeMap::new();
+
+        let txn = db.begin_write().unwrap();
+        {
+            let mut table = txn.open_multimap_table(definition).unwrap();
+            for _ in 0..2_000 {
+                let key = rng.next() % 500;
+                let count = if key.is_multiple_of(25) { 400 } else { 4 };
+                for _ in 0..count {
+                    let value_len = 8 + (rng.next() % 40) as usize;
+                    let value = rng.bytes(value_len);
+                    table.insert(key, value.as_slice()).unwrap();
+                    expected.entry(key).or_default().insert(value);
+                }
+            }
+        }
+        txn.commit().unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut table = txn.open_multimap_table(definition).unwrap();
+            for (key, values) in &mut expected {
+                let removed: Vec<Vec<u8>> = values
+                    .iter()
+                    .filter(|_| rng.next().is_multiple_of(2))
+                    .cloned()
+                    .collect();
+                for value in removed {
+                    assert!(table.remove(*key, value.as_slice()).unwrap());
+                    values.remove(&value);
+                }
+            }
+            for key in 0..500 {
+                if key % 7 == 0 {
+                    table.remove_all(key).unwrap();
+                    expected.remove(&key);
+                }
+            }
+        }
+        expected.retain(|_, values| !values.is_empty());
+        txn.commit().unwrap();
+
+        db.compact(CompactionMode::Balanced).unwrap();
+        let balanced_len = file_len(tmpfile.path());
+        assert!(db.compact(CompactionMode::Maximum).unwrap());
+        assert!(file_len(tmpfile.path()) < balanced_len);
+        assert!(db.check_integrity().unwrap());
+
+        let txn = db.begin_read().unwrap();
+        let table = txn.open_multimap_table(definition).unwrap();
+        let mut stored: BTreeMap<u64, BTreeSet<Vec<u8>>> = BTreeMap::new();
+        for entry in table.iter().unwrap() {
+            let (key, values) = entry.unwrap();
+            for value in values {
+                stored
+                    .entry(key.value())
+                    .or_default()
+                    .insert(value.unwrap().value().to_vec());
+            }
+        }
+        assert_eq!(stored, expected);
+        let total: usize = expected.values().map(BTreeSet::len).sum();
+        assert_eq!(table.len().unwrap(), total as u64);
+    }
+
+    // A key whose values are kept in a subtree, in a table too small for anything else to pack
+    #[test]
+    fn packs_a_subtree() {
+        let tmpfile = create_tempfile();
+        let mut db = Database::create(tmpfile.path()).unwrap();
+        let definition: MultimapTableDefinition<u64, u64> = MultimapTableDefinition::new("x");
+        let mut rng = XorShift(6);
+        let mut expected = BTreeSet::new();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut table = txn.open_multimap_table(definition).unwrap();
+            for _ in 0..20_000 {
+                let value = rng.next();
+                table.insert(0, value).unwrap();
+                expected.insert(value);
+            }
+            let values: Vec<u64> = expected.iter().copied().collect();
+            for value in values {
+                if rng.next().is_multiple_of(2) {
+                    assert!(table.remove(0, value).unwrap());
+                    expected.remove(&value);
+                }
+            }
+        }
+        txn.commit().unwrap();
+
+        db.compact(CompactionMode::Balanced).unwrap();
+        let balanced_leaves = leaf_pages(&db);
+        assert!(db.compact(CompactionMode::Maximum).unwrap());
+        let maximum_leaves = leaf_pages(&db);
+        assert!(
+            maximum_leaves < balanced_leaves,
+            "{maximum_leaves} >= {balanced_leaves}"
+        );
+        assert!(db.check_integrity().unwrap());
+
+        let txn = db.begin_read().unwrap();
+        let table = txn.open_multimap_table(definition).unwrap();
+        let stored: BTreeSet<u64> = table
+            .get(0)
+            .unwrap()
+            .map(|value| value.unwrap().value())
+            .collect();
+        assert_eq!(stored, expected);
+    }
+
+    // Tables already packed, empty, or of a single page are left as they are, while the others
+    // are packed
+    #[test]
+    fn packs_only_tables_that_shrink() {
+        let tmpfile = create_tempfile();
+        let mut db = Database::create(tmpfile.path()).unwrap();
+        let mut rng = XorShift(5);
+        let mut expected: Vec<BTreeMap<Vec<u8>, Vec<u8>>> = vec![];
+        let names: Vec<String> = (0..20).map(|i| format!("table_{i}")).collect();
+
+        let txn = db.begin_write().unwrap();
+        for (i, name) in names.iter().enumerate() {
+            let definition: TableDefinition<&[u8], &[u8]> = TableDefinition::new(name);
+            let mut table = txn.open_table(definition).unwrap();
+            let mut entries = BTreeMap::new();
+            let count = match i % 4 {
+                0 => 0,
+                1 => 1,
+                _ => 50 * i,
+            };
+            for _ in 0..count {
+                let key = rng.bytes(16);
+                let value = rng.bytes(100);
+                table.insert(key.as_slice(), value.as_slice()).unwrap();
+                entries.insert(key, value);
+            }
+            if i % 4 == 3 {
+                let keys: Vec<Vec<u8>> = entries.keys().cloned().collect();
+                for key in keys {
+                    if rng.next().is_multiple_of(2) {
+                        table.remove(key.as_slice()).unwrap();
+                        entries.remove(&key);
+                    }
+                }
+            }
+            expected.push(entries);
+        }
+        txn.commit().unwrap();
+
+        db.compact(CompactionMode::Maximum).unwrap();
+        assert!(db.check_integrity().unwrap());
+        for (name, entries) in names.iter().zip(&expected) {
+            check_table(&db, TableDefinition::new(name), entries);
+        }
+        assert!(!db.compact(CompactionMode::Maximum).unwrap());
+    }
+
+    // Maximum compacts at least as far as Balanced does
+    #[test]
+    fn moves_pages_as_balanced_does() {
+        let tmpfile = create_tempfile();
+        let mut db = Database::create(tmpfile.path()).unwrap();
+        let definition: TableDefinition<u32, &[u8]> = TableDefinition::new("x");
+        let big_value = vec![0u8; 100 * 1024];
+        let txn = db.begin_write().unwrap();
+        {
+            let mut table = txn.open_table(definition).unwrap();
+            for i in 0..100 {
+                table.insert(&i, big_value.as_slice()).unwrap();
+            }
+        }
+        txn.commit().unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut table = txn.open_table(definition).unwrap();
+            for i in 0..90 {
+                table.remove(&i).unwrap();
+            }
+        }
+        txn.commit().unwrap();
+
+        let before = tmpfile.as_file().metadata().unwrap().len();
+        assert!(db.compact(CompactionMode::Maximum).unwrap());
+        let after = tmpfile.as_file().metadata().unwrap().len();
+        assert!(after < before, "{before} -> {after}");
+        assert!(db.check_integrity().unwrap());
+        assert!(!db.compact(CompactionMode::Maximum).unwrap());
+    }
+
+    #[test]
+    fn refused_while_a_savepoint_exists() {
+        let tmpfile = create_tempfile();
+        let mut db = Database::create(tmpfile.path()).unwrap();
+        let txn = db.begin_write().unwrap();
+        let savepoint = txn.ephemeral_savepoint().unwrap();
+        txn.commit().unwrap();
+        assert!(matches!(
+            db.compact(CompactionMode::Maximum),
+            Err(CompactionError::EphemeralSavepointExists)
+        ));
+        drop(savepoint);
+        db.compact(CompactionMode::Maximum).unwrap();
+    }
 }
 
 // A persistent savepoint must be reported as PersistentSavepointExists, even though it also
@@ -4164,7 +4900,7 @@ fn compact_returns_persistent_savepoint_error() {
     let _id = txn.persistent_savepoint().unwrap();
     txn.commit().unwrap();
 
-    let err = db.compact().unwrap_err();
+    let err = db.compact(CompactionMode::Balanced).unwrap_err();
     assert!(
         matches!(err, CompactionError::PersistentSavepointExists),
         "expected PersistentSavepointExists, got {err:?}"
@@ -4189,7 +4925,7 @@ fn compact_returns_ephemeral_savepoint_error() {
     let savepoint = txn.ephemeral_savepoint().unwrap();
     txn.commit().unwrap();
 
-    let err = db.compact().unwrap_err();
+    let err = db.compact(CompactionMode::Balanced).unwrap_err();
     assert!(
         matches!(err, CompactionError::EphemeralSavepointExists),
         "expected EphemeralSavepointExists, got {err:?}"
@@ -4217,7 +4953,7 @@ fn compact_returns_persistent_savepoint_error_after_reopen() {
     }
 
     let mut db = Database::open(tmpfile.path()).unwrap();
-    let err = db.compact().unwrap_err();
+    let err = db.compact(CompactionMode::Balanced).unwrap_err();
     assert!(
         matches!(err, CompactionError::PersistentSavepointExists),
         "expected PersistentSavepointExists, got {err:?}"
@@ -4238,7 +4974,7 @@ fn compact_returns_transaction_in_progress_error() {
     txn.commit().unwrap();
 
     let read_txn = db.begin_read().unwrap();
-    let err = db.compact().unwrap_err();
+    let err = db.compact(CompactionMode::Balanced).unwrap_err();
     assert!(
         matches!(err, CompactionError::TransactionInProgress),
         "expected TransactionInProgress, got {err:?}"
@@ -4246,7 +4982,7 @@ fn compact_returns_transaction_in_progress_error() {
     drop(read_txn);
 
     // Once the read transaction is dropped, compaction is allowed
-    db.compact().unwrap();
+    db.compact(CompactionMode::Balanced).unwrap();
 }
 
 // compact() must not block when the caller still holds the write transaction that created a
@@ -4270,7 +5006,7 @@ fn compact_does_not_block_on_held_write_transaction_with_savepoint() {
 
     let (sender, receiver) = std::sync::mpsc::channel();
     let handle = std::thread::spawn(move || {
-        let result = db.compact();
+        let result = db.compact(CompactionMode::Balanced);
         sender.send(()).unwrap();
         (db, result)
     });
@@ -4286,7 +5022,7 @@ fn compact_does_not_block_on_held_write_transaction_with_savepoint() {
 
     drop(savepoint);
     txn.abort().unwrap();
-    db.compact().unwrap();
+    db.compact(CompactionMode::Balanced).unwrap();
 }
 
 // The same with no savepoint: a held write transaction is a transaction in progress, not a
@@ -4299,7 +5035,7 @@ fn compact_does_not_block_on_held_write_transaction() {
 
     let (sender, receiver) = std::sync::mpsc::channel();
     let handle = std::thread::spawn(move || {
-        let result = db.compact();
+        let result = db.compact(CompactionMode::Balanced);
         sender.send(()).unwrap();
         (db, result)
     });
@@ -4314,7 +5050,7 @@ fn compact_does_not_block_on_held_write_transaction() {
     );
 
     txn.abort().unwrap();
-    db.compact().unwrap();
+    db.compact(CompactionMode::Balanced).unwrap();
 }
 
 // A persistent savepoint created by a still-uncommitted transaction must already block
@@ -4335,7 +5071,7 @@ fn compact_returns_persistent_savepoint_error_before_commit() {
 
     let (sender, receiver) = std::sync::mpsc::channel();
     let handle = std::thread::spawn(move || {
-        let result = db.compact();
+        let result = db.compact(CompactionMode::Balanced);
         sender.send(()).unwrap();
         (db, result)
     });
@@ -4351,11 +5087,19 @@ fn compact_returns_persistent_savepoint_error_before_commit() {
 
     // Aborting rolls back the persistent savepoint, so compaction is allowed again
     txn.abort().unwrap();
-    db.compact().unwrap();
+    db.compact(CompactionMode::Balanced).unwrap();
 }
 
 fn require_send<T: Send>(_: &T) {}
 fn require_sync<T: Sync + Send>(_: &T) {}
+
+// Only has to compile: the guard must stay covariant in its lifetime
+#[allow(dead_code)]
+fn access_guard_mut_is_covariant<'a: 'b, 'b>(
+    guard: AccessGuardMut<'a, u64>,
+) -> AccessGuardMut<'b, u64> {
+    guard
+}
 
 #[test]
 fn is_send() {
@@ -4365,9 +5109,11 @@ fn is_send() {
 
     let txn = db.begin_write().unwrap();
     {
-        let table = txn.open_table(definition).unwrap();
+        let mut table = txn.open_table(definition).unwrap();
         require_send(&table);
         require_sync(&txn);
+        table.insert(0, [].as_slice()).unwrap();
+        require_sync(&table.get_mut(0).unwrap().unwrap());
     }
     txn.commit().unwrap();
 
@@ -4393,16 +5139,7 @@ impl<K: Key + 'static, V: Value + 'static, T: ReadableTable<K, V>> ReadableTable
         self.inner.get(key)
     }
 
-    #[cfg(feature = "experimental-api-5")]
     fn range(&self, range: impl KeyRange<K>) -> redb::Result<Range<'_, K, V>> {
-        self.inner.range(range)
-    }
-
-    #[cfg(not(feature = "experimental-api-5"))]
-    fn range<'a, KR>(&self, range: impl RangeBounds<KR> + 'a) -> redb::Result<Range<'_, K, V>>
-    where
-        KR: Borrow<K::SelfType<'a>> + 'a,
-    {
         self.inner.range(range)
     }
 
@@ -4454,19 +5191,7 @@ impl<K: Key + 'static, V: Key + 'static, T: ReadableMultimapTable<K, V>> Readabl
         self.inner.get(key)
     }
 
-    #[cfg(feature = "experimental-api-5")]
     fn range(&self, range: impl KeyRange<K>) -> redb::Result<MultimapRange<'_, K, V>> {
-        self.inner.range(range)
-    }
-
-    #[cfg(not(feature = "experimental-api-5"))]
-    fn range<'a, KR>(
-        &self,
-        range: impl RangeBounds<KR> + 'a,
-    ) -> redb::Result<MultimapRange<'_, K, V>>
-    where
-        KR: Borrow<K::SelfType<'a>> + 'a,
-    {
         self.inner.range(range)
     }
 }
@@ -5197,7 +5922,7 @@ fn extract_if_next_then_next_back_panic() {
     let txn = db.begin_write().unwrap();
     {
         let mut table = txn.open_table(table_def).unwrap();
-        let mut iter = extract_all_if!(table, |_, _| true).unwrap();
+        let mut iter = table.extract_if(.., |_, _| true).unwrap();
 
         let first = iter.next();
         assert!(first.is_some());

@@ -7,8 +7,6 @@ use crate::table::ReadOnlyUntypedTable;
 use crate::transaction_tracker::{
     LocalSavepointId, SavepointId, TransactionId, TransactionTracker,
 };
-#[cfg(all(debug_assertions, not(feature = "experimental-api-5")))]
-use crate::tree_store::PageNumberHashSet;
 use crate::tree_store::{
     AllocationPolicy, Btree, BtreeHeader, BtreeMut, DatabaseLayout, HeaderGuard,
     InternalTableDefinition, MAX_PAIR_LENGTH, MAX_VALUE_LENGTH, Page, PageAllocator, PageHint,
@@ -42,7 +40,11 @@ use core::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "logging")]
 use log::{debug, warn};
 
-const MAX_PAGES_PER_COMPACTION: usize = 1_000_000;
+// The pages that a pass of compaction considers moving before it commits. Small in unit tests, so
+// that they cover a compaction spread over many passes
+const MAX_PAGES_PER_COMPACTION: usize = if cfg!(test) { 64 } else { 1_000_000 };
+// The pages that a pass of maximum compaction replaces before it commits
+const MAX_PAGES_PER_PACK: usize = MAX_PAGES_PER_COMPACTION;
 const NEXT_SAVEPOINT_TABLE: SystemTableDefinition<(), SavepointId> =
     SystemTableDefinition::new("next_savepoint_id");
 pub(crate) const SAVEPOINT_TABLE: SystemTableDefinition<SavepointId, SerializedSavepoint> =
@@ -1042,107 +1044,6 @@ impl WriteTransaction {
             || system_tables
                 .get_system_table_root(SYSTEM_FREED_TABLE)?
                 .is_some())
-    }
-
-    /// Prints the pages that each part of the database holds, and any it has leaked. Only
-    /// present in debug builds.
-    #[cfg(all(debug_assertions, not(feature = "experimental-api-5")))]
-    #[deprecated(
-        since = "4.5.0",
-        note = "an internal debugging aid, removed in redb 5.0"
-    )]
-    pub fn print_allocated_page_debug(&self) {
-        let mut all_allocated = PageNumberHashSet::from_iter(self.mem.all_allocated_pages());
-
-        self.mem.debug_check_allocator_consistency();
-
-        let mut table_pages = vec![];
-        self.tables
-            .lock()
-            .unwrap()
-            .table_tree
-            .visit_all_pages(|path| {
-                table_pages.push(path.page_number());
-                Ok(())
-            })
-            .unwrap();
-        println!("Tables");
-        for p in table_pages {
-            assert!(all_allocated.remove(&p));
-            println!("{p:?}");
-        }
-
-        let mut system_table_pages = vec![];
-        self.system_tables
-            .lock()
-            .unwrap()
-            .table_tree
-            .visit_all_pages(|path| {
-                system_table_pages.push(path.page_number());
-                Ok(())
-            })
-            .unwrap();
-        println!("System tables");
-        for p in system_table_pages {
-            assert!(all_allocated.remove(&p));
-            println!("{p:?}");
-        }
-
-        {
-            println!("Pending free (in data freed table)");
-            let mut system_tables = self.system_tables.lock().unwrap();
-            let data_freed = system_tables.open_system_table(DATA_FREED_TABLE).unwrap();
-            for entry in data_freed.range::<TransactionIdWithPagination>(..).unwrap() {
-                let (_, entry) = entry.unwrap();
-                for p in entry.value().pages().unwrap() {
-                    assert!(all_allocated.remove(&p));
-                    println!("{p:?}");
-                }
-            }
-        }
-        {
-            println!("Pending free (in system freed table)");
-            let mut system_tables = self.system_tables.lock().unwrap();
-            let system_freed = system_tables.open_system_table(SYSTEM_FREED_TABLE).unwrap();
-            for entry in system_freed
-                .range::<TransactionIdWithPagination>(..)
-                .unwrap()
-            {
-                let (_, entry) = entry.unwrap();
-                for p in entry.value().pages().unwrap() {
-                    assert!(all_allocated.remove(&p));
-                    println!("{p:?}");
-                }
-            }
-        }
-        {
-            let tables = self.tables.lock().unwrap();
-            let pages = tables.freed_pages.lock().unwrap();
-            if !pages.is_empty() {
-                println!("Pages in in-memory data freed_pages");
-                for p in pages.iter() {
-                    println!("{p:?}");
-                    assert!(all_allocated.remove(p));
-                }
-            }
-        }
-        {
-            let system_tables = self.system_tables.lock().unwrap();
-            let pages = system_tables.freed_pages.lock().unwrap();
-            if !pages.is_empty() {
-                println!("Pages in in-memory system freed_pages");
-                for p in pages.iter() {
-                    println!("{p:?}");
-                    assert!(all_allocated.remove(p));
-                }
-            }
-        }
-        if !all_allocated.is_empty() {
-            println!("Leaked pages");
-            for p in all_allocated {
-                println!("{p:?}");
-            }
-        }
     }
 
     /// Creates a snapshot of the current database state, which can be used to rollback the database.
@@ -2336,26 +2237,48 @@ impl WriteTransaction {
         Ok(())
     }
 
-    // Relocate pages to lower number regions/pages
-    // Returns true if a page(s) was moved
-    pub(crate) fn compact_pages(&mut self) -> Result<bool> {
+    // Packs the user tables into fewer pages, replacing about MAX_PAGES_PER_PACK pages at most.
+    // Returns true if a table changed
+    pub(crate) fn pack_tables(&mut self) -> Result<bool> {
+        let mut budget = MAX_PAGES_PER_PACK;
+        let mut tables = self.tables.lock().unwrap();
+        assert!(tables.open_tables.is_empty());
+        tables.table_tree.pack_tables(&mut budget)
+    }
+
+    // Relocate pages of an order below `order_limit` to lower number regions/pages
+    // Returns true if a page(s) was moved, and the order of the smallest page that found no free
+    // page below it, if any did
+    pub(crate) fn compact_pages(&mut self, order_limit: u8) -> Result<(bool, Option<u8>)> {
         let mut progress = false;
 
-        // Find the 1M highest pages
+        // Find the 1M highest pages, of those below the limit
+        let include = |page: PageNumber| page.page_order < order_limit;
         let mut highest_pages = BTreeMap::new();
         let mut tables = self.tables.lock().unwrap();
         let table_tree = &mut tables.table_tree;
-        table_tree.highest_index_pages(MAX_PAGES_PER_COMPACTION, &mut highest_pages)?;
+        table_tree.highest_index_pages(MAX_PAGES_PER_COMPACTION, include, &mut highest_pages)?;
         let mut system_tables = self.system_tables.lock().unwrap();
         let system_table_tree = &mut system_tables.table_tree;
-        system_table_tree.highest_index_pages(MAX_PAGES_PER_COMPACTION, &mut highest_pages)?;
+        system_table_tree.highest_index_pages(
+            MAX_PAGES_PER_COMPACTION,
+            include,
+            &mut highest_pages,
+        )?;
 
         let page_allocator = table_tree.page_allocator().clone();
 
-        // Calculate how many of them can be relocated to lower pages, starting from the last page
+        // Calculate how many of them can be relocated to lower pages, starting from the last page.
+        // Once a page finds no free page below it, neither do the pages of its order and above
+        // that are left: they are lower in the file, and need a block at least as large. Smaller
+        // pages still move, and the blocks they leave are where a larger page moves in a later
+        // pass
         let mut relocation_map = PageNumberHashMap::default();
+        let mut stuck_order = None;
         for path in highest_pages.into_values().rev() {
-            if relocation_map.contains_key(&path.page_number()) {
+            if stuck_order.is_some_and(|order| path.page_number().page_order >= order)
+                || relocation_map.contains_key(&path.page_number())
+            {
                 continue;
             }
             let old_page = page_allocator.get_page(path.page_number(), PageHint::None)?;
@@ -2385,7 +2308,7 @@ impl WriteTransaction {
                 }
             } else {
                 page_allocator.free(new_page_number, &PageTracker::ignore());
-                break;
+                stuck_order = Some(path.page_number().page_order);
             }
         }
 
@@ -2396,7 +2319,7 @@ impl WriteTransaction {
         table_tree.relocate_tables(&relocation_map)?;
         system_table_tree.relocate_tables(&relocation_map)?;
 
-        Ok(progress)
+        Ok((progress, stuck_order))
     }
 
     // NOTE: must be called before store_system_freed_pages() during commit, since this can create
@@ -2675,7 +2598,7 @@ impl WriteTransaction {
     }
 
     #[allow(dead_code)]
-    #[cfg(not(redb_no_std))]
+    #[cfg(feature = "std")]
     pub(crate) fn print_debug(&self) -> Result {
         // Flush any pending updates to make sure we get the latest root
         let mut tables = self.tables.lock().unwrap();
@@ -2721,23 +2644,25 @@ impl WriteTransaction {
 
 impl Drop for WriteTransaction {
     fn drop(&mut self) {
-        if !self.completed && !crate::panicking() && !self.mem.storage_failure() {
-            #[allow(unused_variables)]
-            if let Err(error) = self.abort_inner() {
-                #[cfg(feature = "logging")]
-                warn!("Failure automatically aborting transaction: {error}");
-            }
-        } else if !self.completed && self.mem.storage_failure() {
+        if self.completed {
+            // Nothing to roll back
+        } else if crate::panicking() {
+            // The abort is skipped while unwinding, leaking this transaction's pages: the
+            // session stays usable, but the leak must not outlive the process. The tables
+            // are not locked, even after a storage failure: the panic may have poisoned them
+            self.mem.mark_needs_repair();
+        } else if self.mem.storage_failure() {
             self.tables
                 .lock()
                 .unwrap()
                 .table_tree
                 .clear_root_updates_and_close();
-        } else if !self.completed {
-            // The abort is skipped while unwinding, leaking this transaction's pages: the
-            // session stays usable, but the leak must not outlive the process
-            assert!(crate::panicking());
-            self.mem.mark_needs_repair();
+        } else {
+            #[allow(unused_variables)]
+            if let Err(error) = self.abort_inner() {
+                #[cfg(feature = "logging")]
+                warn!("Failure automatically aborting transaction: {error}");
+            }
         }
         // A failed commit or panic may skip abort_inner(). Retire any remaining registrations
         // before releasing the writer lock, since peers can reuse their persistent IDs.
@@ -2918,7 +2843,6 @@ impl Debug for ReadTransaction {
 
 #[cfg(test)]
 mod test {
-    #[cfg(feature = "experimental-api-5")]
     use crate::ReadableTable;
     use crate::{Database, ReadableDatabase, StorageError, TableDefinition, TransactionError};
 

@@ -1,17 +1,14 @@
-#[cfg(feature = "experimental-api-5")]
 use crate::KeyRange;
 use crate::db::TransactionGuard;
 use crate::multimap_table::DynamicCollectionType::{Inline, SubtreeV2};
 use crate::sealed::Sealed;
 use crate::sync::Mutex;
-use crate::table::{CompatBorrow, OwnedAccessGuard, ReadableTableMetadata, TableStats};
-#[cfg(not(feature = "experimental-api-5"))]
-use crate::tree_store::encode_bounds;
+use crate::table::{OwnedAccessGuard, PanicGuard, ReadableTableMetadata, TableStats};
 use crate::tree_store::{
-    AllPageNumbersBtreeIter, BRANCH, Btree, BtreeCursorRange, BtreeHeader, BtreeMut,
+    AllPageNumbersBtreeIter, BRANCH, Btree, BtreeCursorRange, BtreeHeader, BtreeMut, DEFERRED,
     DynamicCollection, DynamicCollectionType, LEAF, LeafAccessor, MAX_PAIR_LENGTH,
     MAX_VALUE_LENGTH, Page, PageAllocator, PageHint, PageNumber, PageResolver, PageTracker,
-    RawBtree, RawLeafBuilder, multimap_btree_stats,
+    RawBtree, RawLeafBuilder, ScopedBorrow, multimap_btree_stats,
 };
 use crate::types::{Key, Value};
 use crate::{AccessGuard, MultimapTableHandle, Result, StorageError, WriteTransaction};
@@ -24,8 +21,6 @@ use alloc::vec::Vec;
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 use core::mem;
-#[cfg(not(feature = "experimental-api-5"))]
-use core::ops::RangeBounds;
 use core::ops::{Bound, Range, RangeFull};
 
 pub(crate) struct LeafKeyIter<'a, V: Key + 'static> {
@@ -337,7 +332,7 @@ pub struct MultimapRange<'a, K: Key + 'static, V: Key + 'static> {
     _key_type: PhantomData<K>,
     _value_type: PhantomData<V>,
     // Keeps the table borrowed for as long as the range is alive; see `ScopedBorrow`
-    _lifetime: CompatBorrow<'a>,
+    _lifetime: ScopedBorrow<'a>,
 }
 
 impl<K: Key + 'static, V: Key + 'static> MultimapRange<'_, K, V> {
@@ -352,14 +347,13 @@ impl<K: Key + 'static, V: Key + 'static> MultimapRange<'_, K, V> {
             transaction_guard: guard,
             _key_type: PhantomData,
             _value_type: PhantomData,
-            _lifetime: CompatBorrow::default(),
+            _lifetime: ScopedBorrow::default(),
         }
     }
 }
 
-/// Under the redb 5 API preview a [`MultimapTable`] cannot be mutated while a [`MultimapRange`]
-/// over it is alive, even after the range's last use, since the range still holds the table's
-/// pages:
+/// A [`MultimapTable`] cannot be mutated while a [`MultimapRange`] over it is alive, even after the
+/// range's last use, since the range still holds the table's pages:
 ///
 /// ```compile_fail,E0502
 /// use redb::{Database, MultimapTableDefinition, ReadableMultimapTable};
@@ -381,7 +375,7 @@ impl<K: Key + 'static, V: Key + 'static> MultimapRange<'_, K, V> {
 ///     Ok(())
 /// }
 /// ```
-#[cfg(all(doctest, feature = "experimental-api-5"))]
+#[cfg(doctest)]
 mod multimap_range_keeps_the_table_borrowed {}
 
 impl<'a, K: Key + 'static, V: Key + 'static> Iterator for MultimapRange<'a, K, V> {
@@ -571,7 +565,7 @@ impl<'txn, K: Key + 'static, V: Key + 'static> MultimapTable<'txn, K, V> {
     }
 
     #[allow(dead_code)]
-    #[cfg(not(redb_no_std))]
+    #[cfg(feature = "std")]
     pub(crate) fn print_debug(&self, include_values: bool) -> Result {
         self.tree.print_debug(include_values)
     }
@@ -580,6 +574,19 @@ impl<'txn, K: Key + 'static, V: Key + 'static> MultimapTable<'txn, K, V> {
     ///
     /// Returns `true` if the key-value pair was present
     pub fn insert<'k, 'v>(
+        &mut self,
+        key: impl Borrow<K::SelfType<'k>>,
+        value: impl Borrow<V::SelfType<'v>>,
+    ) -> Result<bool> {
+        // The key's values are updated before the entry that names them, so a panic in between,
+        // from the key or value type, must not leave a transaction that can commit
+        let mut panic_guard = PanicGuard::new(self.transaction);
+        let result = self.insert_inner(key, value);
+        panic_guard.disarm();
+        result
+    }
+
+    fn insert_inner<'k, 'v>(
         &mut self,
         key: impl Borrow<K::SelfType<'k>>,
         value: impl Borrow<V::SelfType<'v>>,
@@ -667,9 +674,8 @@ impl<'txn, K: Key + 'static, V: Key + 'static> MultimapTable<'txn, K, V> {
                         drop(page);
                         drop(guard);
 
-                        // Don't bother computing the checksum, since we're about to modify the tree
                         let mut subtree: BtreeMut<V, ()> = BtreeMut::new(
-                            Some(BtreeHeader::new(page_number, 0, num_pairs as u64)),
+                            Some(BtreeHeader::new(page_number, DEFERRED, num_pairs as u64)),
                             self.transaction.transaction_guard(),
                             self.page_allocator.clone(),
                             self.freed_pages.clone(),
@@ -753,6 +759,18 @@ impl<'txn, K: Key + 'static, V: Key + 'static> MultimapTable<'txn, K, V> {
     ///
     /// Returns `true` if the key-value pair was present
     pub fn remove<'k, 'v>(
+        &mut self,
+        key: impl Borrow<K::SelfType<'k>>,
+        value: impl Borrow<V::SelfType<'v>>,
+    ) -> Result<bool> {
+        // See insert()
+        let mut panic_guard = PanicGuard::new(self.transaction);
+        let result = self.remove_inner(key, value);
+        panic_guard.disarm();
+        result
+    }
+
+    fn remove_inner<'k, 'v>(
         &mut self,
         key: impl Borrow<K::SelfType<'k>>,
         value: impl Borrow<V::SelfType<'v>>,
@@ -993,18 +1011,8 @@ impl<K: Key + 'static, V: Key + 'static> ReadableMultimapTable<K, V> for Multima
         Ok(iter)
     }
 
-    #[cfg(feature = "experimental-api-5")]
     fn range(&self, range: impl KeyRange<K>) -> Result<MultimapRange<'_, K, V>> {
         let (lower, upper) = range.key_bounds();
-        self.range_in_bounds(lower, upper)
-    }
-
-    #[cfg(not(feature = "experimental-api-5"))]
-    fn range<'a, KR>(&self, range: impl RangeBounds<KR> + 'a) -> Result<MultimapRange<'_, K, V>>
-    where
-        KR: Borrow<K::SelfType<'a>> + 'a,
-    {
-        let (lower, upper) = encode_bounds::<K, KR, _>(&range);
         self.range_in_bounds(lower, upper)
     }
 }
@@ -1038,23 +1046,12 @@ pub trait ReadableMultimapTable<K: Key + 'static, V: Key + 'static>: ReadableTab
     fn get<'a>(&self, key: impl Borrow<K::SelfType<'a>>) -> Result<MultimapValue<'_, V>>;
 
     /// Returns a double-ended iterator over a range of elements in the table
-    #[cfg(feature = "experimental-api-5")]
     fn range(&self, range: impl KeyRange<K>) -> Result<MultimapRange<'_, K, V>>;
-
-    /// Returns a double-ended iterator over a range of elements in the table
-    #[cfg(not(feature = "experimental-api-5"))]
-    fn range<'a, KR>(&self, range: impl RangeBounds<KR> + 'a) -> Result<MultimapRange<'_, K, V>>
-    where
-        KR: Borrow<K::SelfType<'a>> + 'a;
 
     /// Returns an double-ended iterator over all elements in the table. Values are in ascending
     /// order.
     fn iter(&self) -> Result<MultimapRange<'_, K, V>> {
-        #[cfg(feature = "experimental-api-5")]
-        let range = self.range(..);
-        #[cfg(not(feature = "experimental-api-5"))]
-        let range = self.range::<K::SelfType<'_>>(..);
-        range
+        self.range(..)
     }
 }
 
@@ -1170,13 +1167,6 @@ impl<K: Key + 'static, V: Key + 'static> ReadOnlyMultimapTable<K, V> {
         })
     }
 
-    /// This method is like [`ReadableMultimapTable::get()`], but the iterator is reference counted and keeps the transaction
-    /// alive until it is dropped.
-    #[cfg(not(feature = "experimental-api-5"))]
-    pub fn get<'a>(&self, key: impl Borrow<K::SelfType<'a>>) -> Result<MultimapValue<'static, V>> {
-        self.get_inner(key)
-    }
-
     fn get_inner<'a>(
         &self,
         key: impl Borrow<K::SelfType<'a>>,
@@ -1216,17 +1206,6 @@ impl<K: Key + 'static, V: Key + 'static> ReadOnlyMultimapTable<K, V> {
         ))
     }
 
-    /// This method is like [`ReadableMultimapTable::range()`], but the iterator is reference counted and keeps the transaction
-    /// alive until it is dropped.
-    #[cfg(not(feature = "experimental-api-5"))]
-    pub fn range<'a, KR>(&self, range: impl RangeBounds<KR>) -> Result<MultimapRange<'static, K, V>>
-    where
-        KR: Borrow<K::SelfType<'a>>,
-    {
-        let (lower, upper) = encode_bounds::<K, KR, _>(&range);
-        self.range_in_bounds(lower, upper)
-    }
-
     fn range_in_bounds(
         &self,
         lower: Bound<Vec<u8>>,
@@ -1243,27 +1222,8 @@ impl<K: Key + 'static, V: Key + 'static> ReadOnlyMultimapTable<K, V> {
     /// This method is like [`ReadableMultimapTable::range()`], but the returned iterator is
     /// reference counted and keeps the transaction alive until it is dropped, as do the entries
     /// it yields.
-    #[cfg(feature = "experimental-api-5")]
     pub fn range_owned(&self, range: impl KeyRange<K>) -> Result<OwnedMultimapRange<K, V>> {
         let (lower, upper) = range.key_bounds();
-        Ok(OwnedMultimapRange::new(
-            self.range_in_bounds(lower, upper)?,
-            self.transaction_guard.clone(),
-        ))
-    }
-
-    /// This method is like [`ReadableMultimapTable::range()`], but the returned iterator is
-    /// reference counted and keeps the transaction alive until it is dropped, as do the entries
-    /// it yields.
-    #[cfg(not(feature = "experimental-api-5"))]
-    pub fn range_owned<'a, KR>(
-        &self,
-        range: impl RangeBounds<KR>,
-    ) -> Result<OwnedMultimapRange<K, V>>
-    where
-        KR: Borrow<K::SelfType<'a>>,
-    {
-        let (lower, upper) = encode_bounds::<K, KR, _>(&range);
         Ok(OwnedMultimapRange::new(
             self.range_in_bounds(lower, upper)?,
             self.transaction_guard.clone(),
@@ -1323,18 +1283,8 @@ impl<K: Key + 'static, V: Key + 'static> ReadableMultimapTable<K, V>
         Ok(iter)
     }
 
-    #[cfg(feature = "experimental-api-5")]
     fn range(&self, range: impl KeyRange<K>) -> Result<MultimapRange<'_, K, V>> {
         let (lower, upper) = range.key_bounds();
-        self.range_in_bounds(lower, upper)
-    }
-
-    #[cfg(not(feature = "experimental-api-5"))]
-    fn range<'a, KR>(&self, range: impl RangeBounds<KR> + 'a) -> Result<MultimapRange<'_, K, V>>
-    where
-        KR: Borrow<K::SelfType<'a>> + 'a,
-    {
-        let (lower, upper) = encode_bounds::<K, KR, _>(&range);
         self.range_in_bounds(lower, upper)
     }
 }

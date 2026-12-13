@@ -2,7 +2,8 @@
 //! Corrupts a committed database and checks that opening it with
 //! `set_check_integrity_on_open(true)`, then `check_integrity()`, restoring each persistent
 //! savepoint, and reading and writing after a successful repair, return `Ok` or `Err` and never
-//! panic.
+//! panic. The same goes for opening it read-only with that setting, and reading it if the open
+//! succeeds.
 //!
 //! The pristine database is built once per process and holds every structure a repair walks: a
 //! fixed-width table and a variable-width table, both deep enough for branch pages, values that
@@ -14,7 +15,7 @@
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use redb::{
-    Database, MultimapTableDefinition, MultimapTableHandle, ReadableDatabase,
+    BackendError, Database, MultimapTableDefinition, MultimapTableHandle, ReadableDatabase,
     ReadableMultimapTable, ReadableTable, StorageBackend, TableDefinition, TableHandle,
 };
 use std::convert::TryFrom;
@@ -46,11 +47,11 @@ impl MemoryBackend {
 }
 
 impl StorageBackend for MemoryBackend {
-    fn len(&self) -> Result<u64, io::Error> {
+    fn len(&self) -> Result<u64, BackendError> {
         Ok(self.0.read().unwrap().len() as u64)
     }
 
-    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), io::Error> {
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
         let data = self.0.read().unwrap();
         let start = usize::try_from(offset).map_err(|_| Self::out_of_range())?;
         let end = start
@@ -61,17 +62,17 @@ impl StorageBackend for MemoryBackend {
         Ok(())
     }
 
-    fn set_len(&self, len: u64) -> Result<(), io::Error> {
+    fn set_len(&self, len: u64) -> Result<(), BackendError> {
         let len = usize::try_from(len).map_err(|_| Self::out_of_range())?;
         self.0.write().unwrap().resize(len, 0);
         Ok(())
     }
 
-    fn sync_data(&self) -> Result<(), io::Error> {
+    fn sync_data(&self) -> Result<(), BackendError> {
         Ok(())
     }
 
-    fn write(&self, offset: u64, data: &[u8]) -> Result<(), io::Error> {
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
         let mut storage = self.0.write().unwrap();
         let start = usize::try_from(offset).map_err(|_| Self::out_of_range())?;
         let end = start
@@ -230,6 +231,14 @@ fn apply(bytes: &mut Vec<u8>, mutation: &Mutation) {
 // those as crashes.
 fn exercise(bytes: Vec<u8>) {
     let storage = Arc::new(RwLock::new(bytes));
+    // Before the writable open, which may repair the file
+    if let Ok(db) = Database::builder()
+        .set_cache_size(CACHE_SIZE)
+        .set_check_integrity_on_open(true)
+        .open_read_only_with_backend(MemoryBackend(storage.clone()))
+    {
+        read_everything(&db);
+    }
     let mut db = match Database::builder()
         .set_cache_size(CACHE_SIZE)
         .set_check_integrity_on_open(true)
@@ -244,7 +253,7 @@ fn exercise(bytes: Vec<u8>) {
     write_something(&db);
 }
 
-fn read_everything(db: &Database) {
+fn read_everything(db: &impl ReadableDatabase) {
     let txn = match db.begin_read() {
         Ok(txn) => txn,
         Err(_) => return,
