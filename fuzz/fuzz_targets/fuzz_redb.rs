@@ -53,7 +53,7 @@ impl FuzzerBackend {
     fn decrement_countdown(&self) -> Result<(), std::io::Error> {
         if self
             .countdown
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |x| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |x| {
                 if x > 0 {
                     Some(x - 1)
                 } else {

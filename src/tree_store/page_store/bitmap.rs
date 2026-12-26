@@ -277,13 +277,11 @@ impl U64GroupedBitmap {
 
     pub fn from_bytes(serialized: &[u8]) -> Option<Self> {
         let len = read_u32(serialized, 0)?;
-        let words = serialized[size_of::<u32>()..].chunks_exact(size_of::<u64>());
-        if !words.remainder().is_empty() {
+        let (words, remainder) = serialized[size_of::<u32>()..].as_chunks::<{ size_of::<u64>() }>();
+        if !remainder.is_empty() {
             return None;
         }
-        let data: Vec<u64> = words
-            .map(|word| u64::from_le_bytes(word.try_into().unwrap()))
-            .collect();
+        let data: Vec<u64> = words.iter().copied().map(u64::from_le_bytes).collect();
 
         (data.len() >= Self::required_words(len)).then_some(Self { len, data })
     }

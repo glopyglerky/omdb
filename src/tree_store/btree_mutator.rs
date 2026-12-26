@@ -1324,7 +1324,7 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
         indexes: &[usize],
         allow_in_place: bool,
     ) -> Result<DeletionResult> {
-        debug_assert!(!indexes.is_empty());
+        debug_assert_ne!(indexes.len(), 0);
         debug_assert!(indexes.windows(2).all(|pair| pair[0] < pair[1]));
 
         let accessor = LeafAccessor::new(page.memory(), K::fixed_width(), V::fixed_width());

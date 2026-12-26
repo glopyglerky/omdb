@@ -71,13 +71,13 @@ const PRIMARY_UNFLUSHED: u8 = 8;
 const VERSION_OFFSET: usize = 0;
 const USER_ROOT_NON_NULL_OFFSET: usize = size_of::<u8>();
 const SYSTEM_ROOT_NON_NULL_OFFSET: usize = USER_ROOT_NON_NULL_OFFSET + size_of::<u8>();
-const _UNUSED_OFFSET: usize = SYSTEM_ROOT_NON_NULL_OFFSET + size_of::<u8>();
+const RESERVED_OFFSET: usize = SYSTEM_ROOT_NON_NULL_OFFSET + size_of::<u8>();
 const PADDING: usize = 4;
 
-const USER_ROOT_OFFSET: usize = _UNUSED_OFFSET + size_of::<u8>() + PADDING;
+const USER_ROOT_OFFSET: usize = RESERVED_OFFSET + size_of::<u8>() + PADDING;
 const SYSTEM_ROOT_OFFSET: usize = USER_ROOT_OFFSET + BtreeHeader::serialized_size();
-const _UNUSED2_OFFSET: usize = SYSTEM_ROOT_OFFSET + BtreeHeader::serialized_size();
-const TRANSACTION_ID_OFFSET: usize = _UNUSED2_OFFSET + BtreeHeader::serialized_size();
+const RESERVED2_OFFSET: usize = SYSTEM_ROOT_OFFSET + BtreeHeader::serialized_size();
+const TRANSACTION_ID_OFFSET: usize = RESERVED2_OFFSET + BtreeHeader::serialized_size();
 const TRANSACTION_LAST_FIELD: usize = TRANSACTION_ID_OFFSET + size_of::<u64>();
 
 const SLOT_CHECKSUM_OFFSET: usize = TRANSACTION_SIZE - size_of::<Checksum>();
@@ -731,17 +731,15 @@ mod test {
         }
 
         fn fail_if_armed(&self) -> Result<(), std::io::Error> {
-            let previous = self.operations_until_failure.fetch_update(
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-                |x| {
-                    if x == Self::DISABLED {
-                        None
-                    } else {
-                        Some(x.saturating_sub(1))
-                    }
-                },
-            );
+            let previous =
+                self.operations_until_failure
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |x| {
+                        if x == Self::DISABLED {
+                            None
+                        } else {
+                            Some(x.saturating_sub(1))
+                        }
+                    });
 
             match previous {
                 Ok(1) => {

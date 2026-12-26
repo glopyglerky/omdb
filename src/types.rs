@@ -12,8 +12,6 @@ use core::num::{
     NonZeroI8, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI128, NonZeroU8, NonZeroU16, NonZeroU32,
     NonZeroU64, NonZeroU128,
 };
-#[cfg(feature = "chrono_v0_4")]
-mod chrono_v0_4;
 #[cfg(feature = "uuid")]
 mod uuid;
 
@@ -1352,7 +1350,7 @@ mod tests {
             assert_eq!(<String as Value>::NICHE, Some([0xff].as_slice()));
             assert_eq!(<Option<&str> as Value>::as_bytes(&None), [0xff]);
             assert_eq!(<Option<&str> as Value>::as_bytes(&Some("a")), [b'a']);
-            assert!(<Option<&str> as Value>::as_bytes(&Some("")).is_empty());
+            assert_eq!(<Option<&str> as Value>::as_bytes(&Some("")), [] as [u8; 0]);
             assert_eq!(<Option<String> as Value>::as_bytes(&None), [0xff]);
             assert_eq!(
                 <Option<String> as Value>::as_bytes(&Some("a".to_string())),

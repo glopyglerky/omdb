@@ -1578,7 +1578,7 @@ impl<'b> LeafMutator<'b> {
     pub(super) fn remove_indices(&mut self, indices: &[usize]) {
         let (key_ranges, value_ranges, key_bytes, value_bytes, old_total_len, num_pairs) = {
             let accessor = LeafAccessor::new(self.page, self.fixed_key_size, self.fixed_value_size);
-            assert!(!indices.is_empty());
+            assert_ne!(indices.len(), 0);
             assert!(indices.windows(2).all(|pair| pair[0] < pair[1]));
             assert!(*indices.last().unwrap() < accessor.num_pairs());
             assert!(indices.len() < accessor.num_pairs());

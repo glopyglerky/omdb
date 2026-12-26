@@ -1260,12 +1260,10 @@ fn retain() {
         table.retain(|x, _| x >= 5).unwrap();
         assert_eq!(table.len().unwrap(), 5);
 
-        let mut i = 5u64;
-        for item in table.range(0..10).unwrap() {
+        for (i, item) in (5u64..).zip(table.range(0..10).unwrap()) {
             let (k, v) = item.unwrap();
             assert_eq!(i, k.value());
             assert_eq!(i, v.value());
-            i += 1;
         }
     }
     write_txn.abort().unwrap();

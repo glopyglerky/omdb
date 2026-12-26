@@ -782,7 +782,7 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> CursorMut<'a, 'b, K, V> {
     pub(super) fn seek_to(&mut self, target: Position<'_>) -> Result {
         self.check_not_poisoned()?;
         assert!(self.state.leaf_run_rewrite.is_none());
-        assert!(self.state.removed_indexes.is_empty());
+        assert_eq!(self.state.removed_indexes.len(), 0);
         assert!(self.state.insert_run.is_none());
         self.state.position = None;
         let Some(header) = *self.root else {
@@ -999,7 +999,7 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> CursorMut<'a, 'b, K, V> {
     pub(super) fn remove_next(
         &mut self,
     ) -> Result<Option<(AccessGuard<'a, K>, AccessGuard<'a, V>)>> {
-        assert!(self.state.removed_indexes.is_empty());
+        assert_eq!(self.state.removed_indexes.len(), 0);
         if !self.ensure_has_entry(Direction::Next)? {
             return Ok(None);
         }
@@ -1043,7 +1043,7 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> CursorMut<'a, 'b, K, V> {
     pub(super) fn remove_prev(
         &mut self,
     ) -> Result<Option<(AccessGuard<'a, K>, AccessGuard<'a, V>)>> {
-        assert!(self.state.removed_indexes.is_empty());
+        assert_eq!(self.state.removed_indexes.len(), 0);
         if !self.ensure_has_entry(Direction::Previous)? {
             return Ok(None);
         }
@@ -1097,7 +1097,7 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> CursorMut<'a, 'b, K, V> {
         &mut self,
         direction: Direction,
     ) -> Result<Option<(Vec<u8>, AccessGuard<'a, K>, AccessGuard<'a, V>)>> {
-        assert!(self.state.removed_indexes.is_empty());
+        assert_eq!(self.state.removed_indexes.len(), 0);
         if !self.ensure_has_entry(direction)? {
             return Ok(None);
         }
@@ -1214,7 +1214,7 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> CursorMut<'a, 'b, K, V> {
     // Applies the pending removals, returning the key past which the scan
     // resumes.
     fn flush_removed_entries(&mut self, direction: Direction) -> Result<Vec<u8>> {
-        assert!(!self.state.removed_indexes.is_empty());
+        assert_ne!(self.state.removed_indexes.len(), 0);
 
         let position = self
             .state
@@ -1429,7 +1429,7 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> CursorMut<'a, 'b, K, V> {
         path: Vec<Branch>,
         index: usize,
     ) -> Result<Option<(AccessGuard<'a, K>, AccessGuard<'a, V>)>> {
-        assert!(self.state.removed_indexes.is_empty());
+        assert_eq!(self.state.removed_indexes.len(), 0);
         let path = path.into_iter().map(Branch::into_parts).collect();
         let entry = self.mutate_helper().pop_leaf_entry(leaf, path, index)?;
         Ok(Some(entry))
@@ -1443,7 +1443,7 @@ impl<K: Key + 'static, V: Value + 'static> CursorMut<'_, '_, K, V> {
     /// adjacent to the gap.
     pub(super) fn insert_before(&mut self, key: &[u8], value: &[u8]) -> Result<bool> {
         self.check_not_poisoned()?;
-        assert!(self.state.removed_indexes.is_empty());
+        assert_eq!(self.state.removed_indexes.len(), 0);
         assert!(self.state.leaf_run_rewrite.is_none());
         self.ensure_insert_run(RunDirection::Ascending)?;
         let run = self.state.insert_run.as_mut().unwrap();
@@ -1471,7 +1471,7 @@ impl<K: Key + 'static, V: Value + 'static> CursorMut<'_, '_, K, V> {
     /// adjacent to the gap.
     pub(super) fn insert_after(&mut self, key: &[u8], value: &[u8]) -> Result<bool> {
         self.check_not_poisoned()?;
-        assert!(self.state.removed_indexes.is_empty());
+        assert_eq!(self.state.removed_indexes.len(), 0);
         assert!(self.state.leaf_run_rewrite.is_none());
         self.ensure_insert_run(RunDirection::Descending)?;
         let run = self.state.insert_run.as_mut().unwrap();

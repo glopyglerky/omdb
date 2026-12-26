@@ -1826,11 +1826,8 @@ impl TransactionalMemory {
 
         let mut state = self.state.lock().unwrap();
         // Trim surplus file space, before finalizing the commit
-        let shrunk = if !matches!(shrink_policy, ShrinkPolicy::Never) {
-            Self::try_shrink(&mut state, matches!(shrink_policy, ShrinkPolicy::Maximum))?
-        } else {
-            false
-        };
+        let shrunk = !matches!(shrink_policy, ShrinkPolicy::Never)
+            && Self::try_shrink(&mut state, matches!(shrink_policy, ShrinkPolicy::Maximum))?;
         // Copy the header so that we can release the state lock, while we flush the file
         let mut header = state.header.clone();
         drop(state);

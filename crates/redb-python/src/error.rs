@@ -37,7 +37,7 @@ create_exception!(
     redb,
     TransactionInUse,
     Error,
-    "The transaction is in use by another operation, such as the predicate of a retain()."
+    "The transaction is in use by another operation, such as the predicate of `retain()`."
 );
 
 /// `redb.Io`, an `OSError` as well as an `Error`. `create_exception!` takes one base, so it is

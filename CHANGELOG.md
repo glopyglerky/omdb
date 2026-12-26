@@ -2,6 +2,11 @@
 
 ## omdb fork - Unreleased
 
+* Breaking change. Remove the optional `chrono_v0_4` feature following upstream redb commit
+  `b3e8ab8ecfe08b8b39e45abf69caac35405391f2` and RUSTSEC-2026-0543. For tables using those
+  types, implement `Value` and `Key` on a local type with the original `TypeName`, byte encoding
+  and ordering. See the [migration guide](docs/chrono-migration.md).
+
 * Include the complete RuVector source snapshot at `39a104e50388d41837f86e4001096a01927e1728`
   under `upstream/ruvector`, with its original notices and pinned external submodules.
   Keep it outside the redb workspace and published package. This is a source import,
