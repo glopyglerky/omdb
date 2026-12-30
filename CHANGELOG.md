@@ -2,6 +2,9 @@
 
 ## omdb fork - Unreleased
 
+* Add `Table::delete_batch` with a limit on entries examined and a continuation key
+  that can be used across transactions.
+
 * Backport upstream redb's fix for `try_begin_write()` waiting for the header lock
   in multi-writer mode. A busy header now returns `TransactionError::WouldBlock`.
 

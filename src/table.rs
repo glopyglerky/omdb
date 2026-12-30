@@ -62,6 +62,33 @@ impl TableStats {
     }
 }
 
+/// The result of one bounded deletion pass. Does not borrow the table or transaction.
+#[derive(Debug)]
+pub struct DeleteBatch<K: Key + 'static> {
+    pub(crate) examined: usize,
+    pub(crate) removed: usize,
+    pub(crate) last_key: Option<Vec<u8>>,
+    pub(crate) key_type: core::marker::PhantomData<K>,
+}
+
+impl<K: Key + 'static> DeleteBatch<K> {
+    /// Number of entries tested, including entries kept by the predicate.
+    pub fn examined(&self) -> usize {
+        self.examined
+    }
+
+    /// Number of entries removed from this write transaction.
+    pub fn removed(&self) -> usize {
+        self.removed
+    }
+
+    /// Last key examined if the budget was consumed. Use it as an excluded lower
+    /// bound with the same upper bound. The final batch may be empty.
+    pub fn resume_after(&self) -> Option<K::SelfType<'_>> {
+        self.last_key.as_deref().map(K::from_bytes)
+    }
+}
+
 /// A table containing key-value mappings
 pub struct Table<'txn, K: Key + 'static, V: Value + 'static> {
     name: String,
@@ -170,6 +197,36 @@ impl<'txn, K: Key + 'static, V: Value + 'static> Table<'txn, K, V> {
     ) -> Result<ExtractIf<'_, K, V, F>> {
         let (lower, upper) = range.key_bounds();
         self.extract_in_bounds(lower, upper, predicate)
+    }
+
+    /// Visits at most `limit` entries in ascending key order, removing matches.
+    ///
+    /// Unlike `extract_if(...).take(n)`, the budget covers nonmatches too. Only
+    /// one continuation key is copied. Keep the original upper bound and use
+    /// [`DeleteBatch::resume_after`] after a successful commit. Inserts behind
+    /// the cursor must be picked up on a later pass. To make progress durable,
+    /// save the cursor in another table in the same transaction.
+    ///
+    /// A storage error or a panic in the predicate poisons this transaction.
+    /// The budget bounds predicate calls, not the size of individual entries
+    /// or work performed by the predicate or by commit.
+    pub fn delete_batch(
+        &mut self,
+        range: impl KeyRange<K>,
+        limit: core::num::NonZeroUsize,
+        predicate: impl for<'f> FnMut(K::SelfType<'f>, V::SelfType<'f>) -> bool,
+    ) -> Result<DeleteBatch<K>> {
+        let (lower, upper) = range.key_bounds();
+        let mut guard = PanicGuard::new(self.transaction);
+        let result = self
+            .tree
+            .extract_from_bounds(lower, upper, predicate)
+            .and_then(|iter| iter.delete_batch(limit.get()));
+        guard.disarm();
+        if result.is_err() {
+            self.transaction.poison();
+        }
+        result
     }
 
     fn range_in_bounds(

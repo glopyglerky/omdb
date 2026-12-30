@@ -62,6 +62,35 @@ where
         }
     }
 
+    // Consumed in one call. The caller poisons on any error or unwind.
+    pub(crate) fn delete_batch(mut self, limit: usize) -> Result<crate::DeleteBatch<K>> {
+        let mut batch = crate::DeleteBatch {
+            examined: 0,
+            removed: 0,
+            last_key: None,
+            key_type: core::marker::PhantomData,
+        };
+        while batch.examined < limit {
+            let Some(entry) = self.range.peek_next()? else {
+                break;
+            };
+            batch.examined += 1;
+            if batch.examined == limit {
+                batch.last_key = Some(entry.key_bytes().to_vec());
+            }
+            if (self.predicate)(entry.key(), entry.value()) {
+                self.range
+                    .remove_next()?
+                    .expect("peeked entry must be removable");
+                batch.removed += 1;
+            } else {
+                self.range.next()?;
+            }
+        }
+        self.close()?;
+        Ok(batch)
+    }
+
     pub(crate) fn predicate_panicked(&self) -> bool {
         self.predicate_running
     }
