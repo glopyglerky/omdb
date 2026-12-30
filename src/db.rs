@@ -2689,9 +2689,13 @@ mod test {
         }
 
         fn decrement_countdown(&self) -> Result<(), std::io::Error> {
+            #[allow(
+                deprecated,
+                reason = "Rust 1.90 and the pinned WASI nightly predate try_update"
+            )]
             if self
                 .countdown
-                .try_update(Ordering::SeqCst, Ordering::SeqCst, |x| {
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |x| {
                     if x > 0 { Some(x - 1) } else { None }
                 })
                 .is_err()

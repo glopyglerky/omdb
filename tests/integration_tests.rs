@@ -264,9 +264,13 @@ impl StorageBackend for FailingBackend {
     }
 
     fn sync_data(&self) -> Result<(), BackendError> {
+        #[allow(
+            deprecated,
+            reason = "Rust 1.90 and the pinned WASI nightly predate try_update"
+        )]
         let exhausted = self
             .syncs_left
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                 left.checked_sub(1)
             })
             .is_err();
