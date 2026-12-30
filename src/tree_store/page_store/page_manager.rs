@@ -2270,6 +2270,27 @@ impl TransactionalMemory {
             .drop_data_freed_after(transaction_id);
     }
 
+    // Only non-empty records are kept. A staged restore discards later records on commit.
+    pub(crate) fn visit_unpersisted_frees(
+        &self,
+        start: TransactionId,
+        restored: Option<TransactionId>,
+        mut visit: impl FnMut(PageNumber) -> Result<bool>,
+    ) -> Result {
+        let state = self.unpersisted.lock().unwrap();
+        for (&id, pages) in state.data_freed.range(start..) {
+            if restored.is_some_and(|last| last < id) {
+                break;
+            }
+            for &page in pages {
+                if !visit(page)? {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn unpersisted_data_freed_pages(&self) -> Vec<PageNumber> {
         self.unpersisted.lock().unwrap().pages_pending_free()
     }

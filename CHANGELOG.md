@@ -2,6 +2,9 @@
 
 ## omdb fork - Unreleased
 
+* Add bounded snapshot diagnostics and `WriteTransaction::pinned_space` for inspecting
+  pending frees protected by readers, savepoints and non-durable commits.
+
 * Add `Table::delete_batch` with a limit on entries examined and a continuation key
   that can be used across transactions.
 

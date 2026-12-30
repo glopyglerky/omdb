@@ -1,5 +1,5 @@
 use crate::BackendError;
-use crate::transaction_tracker::{SavepointId, TransactionId, TransactionTracker};
+use crate::transaction_tracker::{PinId, SavepointId, TransactionId, TransactionTracker};
 use crate::transactions::AllocatorStateLatch;
 use crate::tree_store::ReadOnlyBackend;
 use crate::tree_store::{
@@ -483,7 +483,7 @@ pub(crate) enum TransactionGuard {
         // `Some` while this guard owns the transaction's reference, carrying what the tracker
         // needs to release it. `None` when a savepoint becomes persistent: the database
         // owns the reference from then on and releases it when the savepoint is deleted
-        reference: Option<Arc<TransactionalMemory>>,
+        reference: Option<(Arc<TransactionalMemory>, PinId)>,
     },
     Write {
         transaction_id: TransactionId,
@@ -500,13 +500,14 @@ pub(crate) enum TransactionGuard {
 impl TransactionGuard {
     pub(crate) fn new_read(
         transaction_id: TransactionId,
+        pin: PinId,
         tracker: Arc<TransactionTracker>,
         mem: &Arc<TransactionalMemory>,
     ) -> Self {
         Self::Read {
             tracker,
             transaction_id,
-            reference: Some(mem.clone()),
+            reference: Some((mem.clone(), pin)),
         }
     }
 
@@ -532,6 +533,17 @@ impl TransactionGuard {
         drop(reference.take());
     }
 
+    pub(crate) fn pin(&self) -> PinId {
+        let Self::Read {
+            reference: Some((_, pin)),
+            ..
+        } = self
+        else {
+            unreachable!("a new savepoint owns a read reference")
+        };
+        *pin
+    }
+
     pub(crate) fn owns_reference(&self) -> bool {
         matches!(self, Self::Read { reference, .. } if reference.is_some())
     }
@@ -549,9 +561,9 @@ impl TransactionGuard {
         tracker: Arc<TransactionTracker>,
         mem: &Arc<TransactionalMemory>,
     ) -> Result<(Self, Option<BtreeHeader>)> {
-        let (id, root) = tracker.register_read_transaction(mem)?;
+        let (id, pin, root) = tracker.register_read_transaction(mem)?;
 
-        Ok((Self::new_read(id, tracker, mem), root))
+        Ok((Self::new_read(id, pin, tracker, mem), root))
     }
 
     pub(crate) fn new_write(
@@ -586,12 +598,10 @@ impl Drop for TransactionGuard {
     fn drop(&mut self) {
         match self {
             Self::Read {
-                tracker,
-                transaction_id,
-                reference,
+                tracker, reference, ..
             } => {
-                if let Some(mem) = reference {
-                    tracker.deallocate_read_transaction(mem, *transaction_id);
+                if let Some((mem, pin)) = reference {
+                    tracker.deallocate_read_transaction(mem, *pin);
                 }
             }
             Self::Write { slot, .. } => {
@@ -617,6 +627,14 @@ pub trait ReadableDatabase: Sealed {
     ///
     /// Note: these metrics are only collected when the "`cache_metrics`" feature is enabled
     fn cache_stats(&self) -> CacheStats;
+
+    /// Samples at most `limit` of the oldest local snapshot registrations.
+    ///
+    /// Includes savepoints known to this writer, including those staged for
+    /// creation or deletion. A read-only handle tracks only its own readers.
+    /// In multi-writer mode, peer savepoint changes are synchronized at the next
+    /// write transaction. This never enumerates readers of other handles.
+    fn snapshot_diagnostics(&self, limit: usize) -> crate::SnapshotDiagnostics;
 }
 
 /// A redb database opened in read-only mode
@@ -682,6 +700,10 @@ impl ReadableDatabase for ReadOnlyDatabase {
 
     fn cache_stats(&self) -> CacheStats {
         self.mem.cache_stats()
+    }
+
+    fn snapshot_diagnostics(&self, limit: usize) -> crate::SnapshotDiagnostics {
+        self.transaction_tracker.snapshot_diagnostics(limit)
     }
 }
 
@@ -862,6 +884,10 @@ impl ReadableDatabase for Database {
 
     fn cache_stats(&self) -> CacheStats {
         self.mem.cache_stats()
+    }
+
+    fn snapshot_diagnostics(&self, limit: usize) -> crate::SnapshotDiagnostics {
+        self.transaction_tracker.snapshot_diagnostics(limit)
     }
 }
 

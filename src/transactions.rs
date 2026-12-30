@@ -317,6 +317,23 @@ impl<K: Key + 'static, V: Value + 'static> Display for SystemTableDefinition<'_,
     }
 }
 
+/// Pending frees newer than the oldest protected transaction. The same page
+/// can be protected by many readers and is counted only once.
+#[derive(Debug, Default)]
+#[non_exhaustive]
+pub struct PinnedSpace {
+    /// Oldest protected transaction across handles, including durable ancestors
+    /// held for non-durable commits. None means there was no such reference.
+    pub oldest_transaction_id: Option<u64>,
+    /// Bytes in the sampled pending frees, using each allocation's actual order.
+    /// This is a lower bound if truncated. These bytes are still allocated.
+    pub bytes: u64,
+    /// Number of variable-sized allocations counted.
+    pub allocations: usize,
+    /// The budget ran out before the end of the pending free records.
+    pub truncated: bool,
+}
+
 /// Informational storage stats about the database
 #[derive(Debug)]
 pub struct DatabaseStats {
@@ -1197,7 +1214,7 @@ impl WriteTransaction {
             TransactionGuard::allocate_read(self.transaction_tracker.clone(), &self.mem)?;
         let (id, local_id) = self
             .transaction_tracker
-            .allocate_savepoint(transaction.id());
+            .allocate_savepoint(transaction.pin());
         Ok((id, local_id, transaction))
     }
 
@@ -2563,6 +2580,75 @@ impl WriteTransaction {
             .next_back()
             .transpose()?
             .map_or(0, |entry| entry.key().pagination_id + 1))
+    }
+
+    /// Measures the pending frees held back by the reclamation horizon.
+    ///
+    /// Seeks directly to the first transaction newer than the oldest reference.
+    /// Counts at most `limit` allocations with one lookahead. At most `limit` page
+    /// lists are scanned, even when empty. Includes non-durable frees and both trees.
+    /// Excludes changes still queued by this transaction. This is a snapshot
+    /// of the reclamation rule, not an estimate of file shrinkage or a count
+    /// of pages exclusively owned by any one reader.
+    pub fn pinned_space(&mut self, limit: usize) -> Result<PinnedSpace> {
+        let oldest = {
+            let hold = self.mem.lock_header_exclusive()?;
+            self.mem.oldest_active_transaction(
+                self.transaction_tracker
+                    .oldest_local_referenced_transaction(),
+                &hold,
+            )?
+        };
+        let Some(oldest) = oldest else {
+            return Ok(PinnedSpace::default());
+        };
+        let mut sample = PinnedSpace {
+            oldest_transaction_id: Some(oldest.raw_id()),
+            ..PinnedSpace::default()
+        };
+        let page_size = u32::try_from(self.mem.get_page_size()).unwrap();
+        let mut count = |page: PageNumber| -> Result<bool> {
+            if sample.allocations == limit {
+                sample.truncated = true;
+                return Ok(false);
+            }
+            sample.bytes = sample
+                .bytes
+                .checked_add(page.page_size_bytes(page_size))
+                .ok_or_else(|| StorageError::unreachable("Pending free size overflow"))?;
+            sample.allocations += 1;
+            Ok(true)
+        };
+        let start = oldest.next();
+        let mut lists = 0;
+        for definition in [DATA_FREED_TABLE, SYSTEM_FREED_TABLE] {
+            let complete = self.read_existing_system_table(definition, |table| {
+                let first = TransactionIdWithPagination {
+                    transaction_id: start.raw_id(),
+                    pagination_id: 0,
+                };
+                for entry in table.range(&(first..))? {
+                    let entry = entry?;
+                    if lists == limit {
+                        return Ok(false);
+                    }
+                    lists += 1;
+                    for page in entry.value().pages()? {
+                        if !count(page)? {
+                            return Ok(false);
+                        }
+                    }
+                }
+                Ok(true)
+            })?;
+            if complete == Some(false) {
+                sample.truncated = true;
+                return Ok(sample);
+            }
+        }
+        self.mem
+            .visit_unpersisted_frees(start, self.restored_transaction, count)?;
+        Ok(sample)
     }
 
     /// Retrieves information about storage usage in the database

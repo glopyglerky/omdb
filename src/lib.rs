@@ -93,7 +93,8 @@ pub use table::{
     Range, ReadOnlyTable, ReadOnlyUntypedTable, ReadableTable, ReadableTableMetadata, Table,
     TableStats, VacantEntry,
 };
-pub use transactions::{DatabaseStats, Durability, ReadTransaction, WriteTransaction};
+pub use transaction_tracker::{SnapshotDiagnostics, SnapshotInfo, SnapshotKind};
+pub use transactions::{DatabaseStats, Durability, PinnedSpace, ReadTransaction, WriteTransaction};
 pub use tree_store::{AccessGuard, AccessGuardMut, AccessGuardMutInPlace, Savepoint};
 pub use types::{Key, MutInPlaceValue, TypeName, Value};
 
