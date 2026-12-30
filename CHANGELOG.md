@@ -14,7 +14,8 @@
   without walking the data trees.
 
 * Add bounded snapshot diagnostics and `WriteTransaction::pinned_space` for inspecting
-  pending frees protected by readers, savepoints and non-durable commits.
+  pending frees protected by readers, savepoints and non-durable commits. Enable
+  `Builder::set_snapshot_tracking(true)` for individual lifetimes and thread IDs.
 
 * Add `Table::delete_batch` with a limit on entries examined and a continuation key
   that can be used across transactions.

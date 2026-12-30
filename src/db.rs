@@ -510,11 +510,11 @@ impl Drop for WriteSlot {
 pub(crate) enum TransactionGuard {
     Read {
         tracker: Arc<TransactionTracker>,
-        transaction_id: TransactionId,
+        pin: PinId,
         // `Some` while this guard owns the transaction's reference, carrying what the tracker
         // needs to release it. `None` when a savepoint becomes persistent: the database
         // owns the reference from then on and releases it when the savepoint is deleted
-        reference: Option<(Arc<TransactionalMemory>, PinId)>,
+        reference: Option<Arc<TransactionalMemory>>,
     },
     Write {
         transaction_id: TransactionId,
@@ -530,15 +530,14 @@ pub(crate) enum TransactionGuard {
 
 impl TransactionGuard {
     pub(crate) fn new_read(
-        transaction_id: TransactionId,
         pin: PinId,
         tracker: Arc<TransactionTracker>,
         mem: &Arc<TransactionalMemory>,
     ) -> Self {
         Self::Read {
             tracker,
-            transaction_id,
-            reference: Some((mem.clone(), pin)),
+            pin,
+            reference: Some(mem.clone()),
         }
     }
 
@@ -549,7 +548,7 @@ impl TransactionGuard {
     ) -> Self {
         Self::Read {
             tracker,
-            transaction_id,
+            pin: PinId::untracked(transaction_id),
             reference: None,
         }
     }
@@ -566,7 +565,8 @@ impl TransactionGuard {
 
     pub(crate) fn pin(&self) -> PinId {
         let Self::Read {
-            reference: Some((_, pin)),
+            reference: Some(_),
+            pin,
             ..
         } = self
         else {
@@ -592,9 +592,9 @@ impl TransactionGuard {
         tracker: Arc<TransactionTracker>,
         mem: &Arc<TransactionalMemory>,
     ) -> Result<(Self, Option<BtreeHeader>)> {
-        let (id, pin, root) = tracker.register_read_transaction(mem)?;
+        let (pin, root) = tracker.register_read_transaction(mem)?;
 
-        Ok((Self::new_read(id, pin, tracker, mem), root))
+        Ok((Self::new_read(pin, tracker, mem), root))
     }
 
     pub(crate) fn new_write(
@@ -615,9 +615,8 @@ impl TransactionGuard {
 
     pub(crate) fn id(&self) -> TransactionId {
         match self {
-            Self::Read { transaction_id, .. } | Self::Write { transaction_id, .. } => {
-                *transaction_id
-            }
+            Self::Read { pin, .. } => pin.0,
+            Self::Write { transaction_id, .. } => *transaction_id,
             Self::Untracked => {
                 panic!("TransactionGuard::id() called on an untracked guard")
             }
@@ -629,9 +628,11 @@ impl Drop for TransactionGuard {
     fn drop(&mut self) {
         match self {
             Self::Read {
-                tracker, reference, ..
+                tracker,
+                reference,
+                pin,
             } => {
-                if let Some((mem, pin)) = reference {
+                if let Some(mem) = reference {
                     tracker.deallocate_read_transaction(mem, *pin);
                 }
             }
@@ -661,6 +662,8 @@ pub trait ReadableDatabase: Sealed {
 
     /// Samples at most `limit` of the oldest local snapshot registrations.
     ///
+    /// Counts and writer state are always available. For individual records,
+    /// enable [`Builder::set_snapshot_tracking`] before opening the database.
     /// Includes savepoints known to this writer, including those staged for
     /// creation or deletion. A read-only handle tracks only its own readers.
     /// In multi-writer mode, peer savepoint changes are synchronized at the next
@@ -769,14 +772,9 @@ impl ReadOnlyDatabase {
         Ok(self.mem.close(None)?)
     }
 
-    fn new(
-        file: Box<dyn StorageBackend>,
-        page_size: usize,
-        region_size: Option<u64>,
-        cache_size: usize,
-        concurrency_mode: ConcurrencyMode,
-        check_integrity: bool,
-    ) -> Result<Self, DatabaseError> {
+    fn new(file: Box<dyn StorageBackend>, builder: &Builder) -> Result<Self, DatabaseError> {
+        let concurrency_mode = builder.concurrency_mode;
+        let check_integrity = builder.check_integrity_on_open;
         #[cfg(feature = "logging")]
         let file_path = format!("{:?}", &file);
         #[cfg(feature = "logging")]
@@ -784,15 +782,18 @@ impl ReadOnlyDatabase {
         let (mem, _writer_lock) = TransactionalMemory::new(
             Box::new(ReadOnlyBackend::new(file)),
             false,
-            page_size,
-            region_size,
-            cache_size,
+            builder.page_size,
+            None,
+            builder.cache_size,
             true,
             concurrency_mode,
         )?;
         let mem = Arc::new(mem);
         let next_transaction_id = mem.get_last_committed_transaction_id()?.next();
-        let transaction_tracker = Arc::new(TransactionTracker::new(next_transaction_id));
+        let transaction_tracker = Arc::new(TransactionTracker::with_tracking(
+            next_transaction_id,
+            builder.track_snapshots,
+        ));
         if concurrency_mode.is_multi_process_writable() {
             // A reader beside a multi-process writer never allocates, so it loads no allocator
             // state
@@ -1880,16 +1881,11 @@ impl Database {
     fn new(
         file: Box<dyn StorageBackend>,
         allow_initialize: bool,
-        page_size: usize,
-        region_size: Option<u64>,
-        cache_size: usize,
-        concurrency_mode: ConcurrencyMode,
-        repair: RepairConfig<'_>,
+        builder: &Builder,
     ) -> Result<Self, DatabaseError> {
-        let RepairConfig {
-            check_integrity: check_integrity_on_open,
-            callback: repair_callback,
-        } = repair;
+        let concurrency_mode = builder.concurrency_mode;
+        let check_integrity_on_open = builder.check_integrity_on_open;
+        let repair_callback = builder.repair_callback.as_ref();
         #[cfg(feature = "logging")]
         let file_path = format!("{:?}", &file);
         #[cfg(feature = "logging")]
@@ -1899,9 +1895,13 @@ impl Database {
         let (mem, writer_lock) = TransactionalMemory::new(
             file,
             allow_initialize,
-            page_size,
-            region_size,
-            cache_size,
+            builder.page_size,
+            if allow_initialize {
+                builder.region_size
+            } else {
+                None
+            },
+            builder.cache_size,
             false,
             concurrency_mode,
         )?;
@@ -1963,7 +1963,10 @@ impl Database {
         mem.begin_writable()?;
         let next_transaction_id = mem.get_last_committed_transaction_id()?.next();
 
-        let transaction_tracker = Arc::new(TransactionTracker::new(next_transaction_id));
+        let transaction_tracker = Arc::new(TransactionTracker::with_tracking(
+            next_transaction_id,
+            builder.track_snapshots,
+        ));
 
         // Restore the tracker state for any persistent savepoints
         Self::sync_persistent_savepoints(&transaction_tracker, &mem, writer_lock.as_ref())?;
@@ -2471,12 +2474,6 @@ pub enum CompactionMode {
     Maximum,
 }
 
-// How an open treats a file that needs a repair, or is asked for one
-struct RepairConfig<'a> {
-    check_integrity: bool,
-    callback: &'a (dyn Fn(&mut RepairSession) + 'static),
-}
-
 /// Configuration builder of a redb [Database].
 pub struct Builder {
     page_size: usize,
@@ -2484,6 +2481,7 @@ pub struct Builder {
     cache_size: usize,
     concurrency_mode: ConcurrencyMode,
     check_integrity_on_open: bool,
+    track_snapshots: bool,
     repair_callback: Box<dyn Fn(&mut RepairSession)>,
 }
 
@@ -2504,6 +2502,7 @@ impl Builder {
             concurrency_mode: ConcurrencyMode::ExclusiveWriter,
             cache_size: 1024 * 1024 * 1024,
             check_integrity_on_open: false,
+            track_snapshots: false,
             repair_callback: Box::new(|_| {}),
         }
     }
@@ -2534,6 +2533,16 @@ impl Builder {
     pub fn set_page_size(&mut self, size: usize) -> &mut Self {
         assert!(size.is_power_of_two());
         self.page_size = core::cmp::max(size, 512);
+        self
+    }
+
+    /// Collect individual reader and savepoint records for
+    /// [`ReadableDatabase::snapshot_diagnostics`]. Off by default.
+    ///
+    /// Adds one in-memory record per live snapshot registration and records
+    /// its creation time and thread when supported. Does not change retention.
+    pub fn set_snapshot_tracking(&mut self, enabled: bool) -> &mut Self {
+        self.track_snapshots = enabled;
         self
     }
 
@@ -2592,18 +2601,7 @@ impl Builder {
             .truncate(false)
             .open(path)?;
 
-        Database::new(
-            Box::new(FileBackend::from_file(file)),
-            true,
-            self.page_size,
-            self.region_size,
-            self.cache_size,
-            self.concurrency_mode,
-            RepairConfig {
-                check_integrity: self.check_integrity_on_open,
-                callback: &self.repair_callback,
-            },
-        )
+        Database::new(Box::new(FileBackend::from_file(file)), true, self)
     }
 
     /// Opens an existing redb database.
@@ -2611,18 +2609,7 @@ impl Builder {
     pub fn open(&self, path: impl AsRef<Path>) -> Result<Database, DatabaseError> {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
 
-        Database::new(
-            Box::new(FileBackend::from_file(file)),
-            false,
-            self.page_size,
-            None,
-            self.cache_size,
-            self.concurrency_mode,
-            RepairConfig {
-                check_integrity: self.check_integrity_on_open,
-                callback: &self.repair_callback,
-            },
-        )
+        Database::new(Box::new(FileBackend::from_file(file)), false, self)
     }
 
     /// Opens an existing redb database.
@@ -2654,14 +2641,7 @@ impl Builder {
         &self,
         backend: impl StorageBackend,
     ) -> Result<ReadOnlyDatabase, DatabaseError> {
-        ReadOnlyDatabase::new(
-            Box::new(backend),
-            self.page_size,
-            None,
-            self.cache_size,
-            self.concurrency_mode,
-            self.check_integrity_on_open,
-        )
+        ReadOnlyDatabase::new(Box::new(backend), self)
     }
 
     /// Open an existing or create a new database with the given backend.
@@ -2669,18 +2649,7 @@ impl Builder {
         &self,
         backend: impl StorageBackend,
     ) -> Result<Database, DatabaseError> {
-        Database::new(
-            Box::new(backend),
-            true,
-            self.page_size,
-            self.region_size,
-            self.cache_size,
-            self.concurrency_mode,
-            RepairConfig {
-                check_integrity: self.check_integrity_on_open,
-                callback: &self.repair_callback,
-            },
-        )
+        Database::new(Box::new(backend), true, self)
     }
 }
 

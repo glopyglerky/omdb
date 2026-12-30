@@ -78,6 +78,8 @@ pub struct SnapshotInfo {
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct SnapshotDiagnostics {
+    /// Whether [`crate::Builder::set_snapshot_tracking`] enabled individual records.
+    pub tracking_enabled: bool,
     /// Number of reader and savepoint references, including those omitted from `snapshots`.
     pub total: usize,
     /// Oldest snapshot transaction first, with earlier registrations breaking ties.
@@ -96,7 +98,13 @@ pub struct SnapshotDiagnostics {
 // The guard, then the database for persistent savepoints, owns the same registration
 // throughout. Reclamation still uses only live_read_transactions and the lock protocol.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct PinId(TransactionId, u64);
+pub(crate) struct PinId(pub(crate) TransactionId, u64);
+
+impl PinId {
+    pub(crate) fn untracked(transaction: TransactionId) -> Self {
+        Self(transaction, 0)
+    }
+}
 
 struct Pin {
     kind: SnapshotKind,
@@ -107,7 +115,6 @@ struct Pin {
 struct SavepointRegistration {
     local_id: LocalSavepointId,
     pin: PinId,
-    transaction_id: TransactionId,
 }
 
 impl SavepointId {
@@ -166,8 +173,9 @@ enum WriteSlotState {
 }
 
 struct State {
+    snapshot_count: usize,
     next_pin: u64,
-    pins: BTreeMap<PinId, Pin>,
+    pins: Option<BTreeMap<PinId, Pin>>,
     next_savepoint_id: SavepointId,
     next_local_savepoint_id: LocalSavepointId,
     // reference count of read transactions per transaction id
@@ -195,9 +203,13 @@ struct State {
 
 impl State {
     fn pin(&mut self, transaction: TransactionId, kind: SnapshotKind) -> PinId {
+        self.snapshot_count += 1;
+        let Some(pins) = &mut self.pins else {
+            return PinId::untracked(transaction);
+        };
         let pin = PinId(transaction, self.next_pin);
         self.next_pin = self.next_pin.checked_add(1).unwrap();
-        self.pins.insert(
+        pins.insert(
             pin,
             Pin {
                 kind,
@@ -210,14 +222,23 @@ impl State {
         pin
     }
 
+    fn unpin(&mut self, pin: PinId) {
+        self.snapshot_count -= 1;
+        if let Some(pins) = &mut self.pins {
+            pins.remove(&pin);
+        }
+    }
+
+    fn set_kind(&mut self, pin: PinId, kind: SnapshotKind) {
+        if let Some(pins) = &mut self.pins {
+            pins.get_mut(&pin).unwrap().kind = kind;
+        }
+    }
+
     fn register_savepoint(&mut self, id: SavepointId, pin: PinId) -> LocalSavepointId {
         let local_id = self.next_local_savepoint_id;
         self.next_local_savepoint_id = LocalSavepointId(local_id.0.checked_add(1).unwrap());
-        let registration = SavepointRegistration {
-            local_id,
-            pin,
-            transaction_id: pin.0,
-        };
+        let registration = SavepointRegistration { local_id, pin };
         assert!(self.valid_savepoints.insert(id, registration).is_none());
         local_id
     }
@@ -328,11 +349,17 @@ pub(crate) struct TransactionTracker {
 }
 
 impl TransactionTracker {
+    #[cfg(test)]
     pub(crate) fn new(next_transaction_id: TransactionId) -> Self {
+        Self::with_tracking(next_transaction_id, true)
+    }
+
+    pub(crate) fn with_tracking(next_transaction_id: TransactionId, track_snapshots: bool) -> Self {
         Self {
             state: Mutex::new(State {
-                next_pin: 0,
-                pins: BTreeMap::new(),
+                snapshot_count: 0,
+                next_pin: 1,
+                pins: track_snapshots.then(BTreeMap::new),
                 next_savepoint_id: SavepointId(0),
                 next_local_savepoint_id: LocalSavepointId(0),
                 live_read_transactions: BTreeMap::default(),
@@ -540,14 +567,14 @@ impl TransactionTracker {
         let gone: Vec<SavepointId> = state
             .persistent_savepoints
             .iter()
-            .filter(|id| current.get(id) != Some(&state.valid_savepoints[id].transaction_id))
+            .filter(|id| current.get(id) != Some(&state.valid_savepoints[id].pin.0))
             .copied()
             .collect();
         for id in gone {
             state.persistent_savepoints.remove(&id);
             let registration = state.valid_savepoints.remove(&id).unwrap();
-            state.pins.remove(&registration.pin);
-            state.dereference_persistent_savepoint(registration.transaction_id);
+            state.unpin(registration.pin);
+            state.dereference_persistent_savepoint(registration.pin.0);
         }
         for (&id, &transaction) in current {
             if state.valid_savepoints.contains_key(&id) {
@@ -571,7 +598,7 @@ impl TransactionTracker {
     ) {
         let mut state = self.state.lock().unwrap();
         let pin = state.valid_savepoints[&id].pin;
-        state.pins.get_mut(&pin).unwrap().kind = SnapshotKind::PersistentSavepoint(id.0);
+        state.set_kind(pin, SnapshotKind::PersistentSavepoint(id.0));
         let transaction = pin.0;
         state.persistent_savepoints.insert(id);
         state.convert_reference_to_persistent_savepoint(mem, transaction);
@@ -580,7 +607,7 @@ impl TransactionTracker {
     pub(crate) fn register_read_transaction(
         &self,
         mem: &TransactionalMemory,
-    ) -> Result<(TransactionId, PinId, Option<BtreeHeader>)> {
+    ) -> Result<(PinId, Option<BtreeHeader>)> {
         let header = mem.lock_header_shared()?;
         // Hold the tracker across snapshot capture and registration so reclamation cannot
         // miss this reader. The header lock also excludes peer commits and local reloads.
@@ -588,12 +615,12 @@ impl TransactionTracker {
         let (id, root) = mem.latest_committed_snapshot(&header)?;
         state.add_active_transaction_lock_reference(mem, id, &header)?;
 
-        Ok((id, state.pin(id, SnapshotKind::Reader), root))
+        Ok((state.pin(id, SnapshotKind::Reader), root))
     }
 
     pub(crate) fn deallocate_read_transaction(&self, mem: &TransactionalMemory, pin: PinId) {
         let mut state = self.state.lock().unwrap();
-        state.pins.remove(&pin);
+        state.unpin(pin);
         state.remove_active_transaction_lock_reference(mem, pin.0);
     }
 
@@ -604,6 +631,7 @@ impl TransactionTracker {
         let snapshots = state
             .pins
             .iter()
+            .flatten()
             .take(limit)
             .map(|(id, pin)| SnapshotInfo {
                 registration_id: id.1,
@@ -621,7 +649,8 @@ impl TransactionTracker {
             })
             .collect();
         SnapshotDiagnostics {
-            total: state.pins.len(),
+            tracking_enabled: state.pins.is_some(),
+            total: state.snapshot_count,
             snapshots,
             pending_non_durable_commits: state.pending_non_durable_commits.len(),
             oldest_transaction_id: state
@@ -676,7 +705,7 @@ impl TransactionTracker {
         let mut state = self.state.lock().unwrap();
         let id = state.next_savepoint_id.next();
         state.next_savepoint_id = id;
-        state.pins.get_mut(&pin).unwrap().kind = SnapshotKind::EphemeralSavepoint(id.0);
+        state.set_kind(pin, SnapshotKind::EphemeralSavepoint(id.0));
         let local_id = state.register_savepoint(id, pin);
         (id, local_id)
     }
@@ -696,7 +725,7 @@ impl TransactionTracker {
     ) {
         let mut state = self.state.lock().unwrap();
         let registration = state.valid_savepoints.remove(&savepoint).unwrap();
-        state.pins.remove(&registration.pin);
+        state.unpin(registration.pin);
         state.persistent_savepoints.remove(&savepoint);
         state.dereference_persistent_savepoint(transaction);
     }
@@ -734,8 +763,7 @@ impl TransactionTracker {
         let mut state = self.state.lock().unwrap();
         for id in savepoints {
             if let Some(registration) = state.valid_savepoints.remove(&id) {
-                state.pins.get_mut(&registration.pin).unwrap().kind =
-                    SnapshotKind::InvalidatedSavepoint(id.0);
+                state.set_kind(registration.pin, SnapshotKind::InvalidatedSavepoint(id.0));
             }
             state.persistent_savepoints.remove(&id);
         }
@@ -754,7 +782,7 @@ impl TransactionTracker {
             .valid_savepoints
             .iter()
             .find(|(id, _)| !exclude.contains(id))
-            .map(|(id, registration)| (*id, registration.transaction_id))
+            .map(|(id, registration)| (*id, registration.pin.0))
     }
 
     pub(crate) fn oldest_local_referenced_transaction(&self) -> Option<TransactionId> {

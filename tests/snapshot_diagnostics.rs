@@ -18,9 +18,50 @@ fn fill(db: &Database) {
 }
 
 #[test]
+fn default_counts_are_independent_of_tracking() {
+    let file = NamedTempFile::new().unwrap();
+    let db = Database::create(file.path()).unwrap();
+    let first = db.begin_read().unwrap();
+    let second = db.begin_read().unwrap();
+    let txn = db.begin_write().unwrap();
+    let id = txn.persistent_savepoint().unwrap();
+    txn.commit().unwrap();
+    let status = db.snapshot_diagnostics(10);
+    assert!(!status.tracking_enabled);
+    assert!(status.snapshots.is_empty());
+    assert_eq!(status.total, 3);
+    assert!(status.oldest_transaction_id.is_some());
+    drop((first, second));
+    assert_eq!(db.snapshot_diagnostics(0).total, 1);
+    db.close().unwrap();
+    let db = Database::open(file.path()).unwrap();
+    assert_eq!(db.snapshot_diagnostics(0).total, 1);
+    let txn = db.begin_write().unwrap();
+    assert!(txn.delete_persistent_savepoint(id).unwrap());
+    txn.commit().unwrap();
+    assert_eq!(db.snapshot_diagnostics(0).total, 0);
+    db.close().unwrap();
+
+    let db = Database::builder()
+        .set_snapshot_tracking(true)
+        .open_read_only(file.path())
+        .unwrap();
+    let read = db.begin_read().unwrap();
+    let status = db.snapshot_diagnostics(1);
+    assert!(status.tracking_enabled);
+    assert_eq!(status.total, 1);
+    assert_eq!(status.snapshots[0].kind, SnapshotKind::Reader);
+    drop(read);
+    assert_eq!(db.snapshot_diagnostics(1).total, 0);
+}
+
+#[test]
 fn concurrent_readers_and_owned_guards_are_individually_visible() {
     let f = NamedTempFile::new().unwrap();
-    let db = Database::create(f.path()).unwrap();
+    let db = Database::builder()
+        .set_snapshot_tracking(true)
+        .create(f.path())
+        .unwrap();
     fill(&db);
     let first = db.begin_read().unwrap();
     let (guard, owner) = thread::scope(|s| {
@@ -88,7 +129,10 @@ fn concurrent_readers_and_owned_guards_are_individually_visible() {
 #[test]
 fn savepoint_transfer_abort_invalidation_and_reopen() {
     let f = NamedTempFile::new().unwrap();
-    let db = Database::create(f.path()).unwrap();
+    let db = Database::builder()
+        .set_snapshot_tracking(true)
+        .create(f.path())
+        .unwrap();
     let txn = db.begin_write().unwrap();
     txn.persistent_savepoint().unwrap();
     txn.abort().unwrap();
@@ -120,7 +164,10 @@ fn savepoint_transfer_abort_invalidation_and_reopen() {
     drop(handle);
     assert_eq!(db.snapshot_diagnostics(1).total, 1);
     db.close().unwrap();
-    let db = Database::open(f.path()).unwrap();
+    let db = Database::builder()
+        .set_snapshot_tracking(true)
+        .open(f.path())
+        .unwrap();
     let pins = db.snapshot_diagnostics(1);
     assert_eq!(pins.total, 1);
     assert_eq!(
