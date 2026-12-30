@@ -1350,7 +1350,9 @@ impl Database {
 
     /// Compacts the database file, as thoroughly as `mode` asks
     ///
-    /// Returns `true` if compaction was performed, and `false` if no futher compaction was possible
+    /// Returns whether pages were moved or packed. For [`CompactionMode::Trim`],
+    /// returns whether the backing storage became shorter. Use
+    /// [`ReadableDatabase::storage_usage`] to measure allocated blocks separately.
     pub fn compact(&mut self, mode: CompactionMode) -> Result<bool, CompactionError> {
         // These checks must run before begin_write(): the caller may legally hold an open
         // WriteTransaction (it is not lifetime-bound to the Database), on which begin_write()
@@ -1403,12 +1405,17 @@ impl Database {
         // Use 2-phase commit to avoid any possible security issues. Plus this compaction is going to be so slow that it doesn't matter.
         // Once https://github.com/cberner/redb/issues/829 is fixed, we should upgrade this to use quick-repair -- that way the user
         // can cancel the compaction without requiring a full repair afterwards
-        let txn = self
-            .begin_write_with(writer_lock.as_ref(), header_lock.as_ref())
-            .map_err(|e| e.into_storage_error())?;
+        let mut txn = begin_write_with_allocation_policy(
+            &self.transaction_tracker,
+            &self.mem,
+            writer_lock.as_ref(),
+            header_lock.as_ref(),
+            AllocationPolicy::Lowest,
+        )
+        .map_err(|e| e.into_storage_error())?;
         // Re-check inside the write transaction: a concurrent writer may have created a
         // savepoint between the checks above and the start of this transaction.
-        if txn.list_persistent_savepoints()?.next().is_some() {
+        if txn.has_persistent_savepoints()? {
             return Err(CompactionError::PersistentSavepointExists);
         }
         if self.transaction_tracker.any_savepoint_exists() {
@@ -1425,6 +1432,17 @@ impl Database {
                 .is_some()
         {
             return Err(CompactionError::TransactionInProgress);
+        }
+        if mode == CompactionMode::Trim {
+            // A single normal commit. In particular, keep the allocator record
+            // required by a multi-writer peer, and publish before truncating.
+            let before = self.storage_usage()?.length;
+            txn.disable_post_commit_free();
+            txn.set_two_phase_commit(true);
+            txn.set_shrink_policy(ShrinkPolicy::Maximum);
+            txn.commit_with(header_lock.as_ref())
+                .map_err(|e| e.into_storage_error())?;
+            return Ok(self.storage_usage()?.length < before);
         }
         txn.abort()?;
         // Commit to free up any pending free pages
@@ -2438,6 +2456,12 @@ pub enum CompactionMode {
     /// for later inserts to fill, without splitting pages. The default.
     #[default]
     Balanced,
+    /// Run one two-phase commit that trims the free tail without packing or
+    /// relocating user data. Uses the same exclusive checks as full compaction.
+    /// Interior holes remain available for reuse. Like any durable commit this
+    /// can process a backlog of pending frees, publish non-durable writes and
+    /// require space for metadata. No minimum reduction is guaranteed.
+    Trim,
     /// Also packs the entries of partially filled pages into fewer pages.
     ///
     /// Slower than [`CompactionMode::Balanced`], since the entries of those pages are copied. It

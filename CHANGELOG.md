@@ -2,6 +2,9 @@
 
 ## omdb fork - Unreleased
 
+* Add `CompactionMode::Trim` for a single exclusive commit that trims trailing
+  free pages without packing or relocating user data.
+
 * Report backend length and optional filesystem block allocation with
   `ReadableDatabase::storage_usage`. Compare samples around exclusive maintenance
   to measure the reduction in allocated blocks.

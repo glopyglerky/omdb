@@ -1227,6 +1227,13 @@ impl WriteTransaction {
         Ok(true)
     }
 
+    pub(crate) fn has_persistent_savepoints(&self) -> Result<bool> {
+        Ok(self
+            .read_existing_system_table(SAVEPOINT_TABLE, |table| table.len())?
+            .unwrap_or(0)
+            != 0)
+    }
+
     /// List all persistent savepoints
     pub fn list_persistent_savepoints(&self) -> Result<impl Iterator<Item = u64>> {
         let Some(savepoints) = self.read_existing_system_table(SAVEPOINT_TABLE, |table| {
