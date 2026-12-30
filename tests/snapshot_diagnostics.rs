@@ -1,8 +1,8 @@
-use redb::{
-    Database, Durability, ReadableDatabase, SnapshotKind, TableDefinition, TransactionError,
-};
+mod maintenance_support;
+
+use redb::{Database, Durability, ReadableDatabase, SnapshotKind, TableDefinition};
+#[cfg(not(target_os = "wasi"))]
 use std::thread;
-use tempfile::NamedTempFile;
 
 const TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("snapshots");
 
@@ -19,7 +19,7 @@ fn fill(db: &Database) {
 
 #[test]
 fn default_counts_are_independent_of_tracking() {
-    let file = NamedTempFile::new().unwrap();
+    let file = maintenance_support::create_tempfile();
     let db = Database::create(file.path()).unwrap();
     let first = db.begin_read().unwrap();
     let second = db.begin_read().unwrap();
@@ -55,9 +55,10 @@ fn default_counts_are_independent_of_tracking() {
     assert_eq!(db.snapshot_diagnostics(1).total, 0);
 }
 
+#[cfg(not(target_os = "wasi"))]
 #[test]
 fn concurrent_readers_and_owned_guards_are_individually_visible() {
-    let f = NamedTempFile::new().unwrap();
+    let f = maintenance_support::create_tempfile();
     let db = Database::builder()
         .set_snapshot_tracking(true)
         .create(f.path())
@@ -92,7 +93,7 @@ fn concurrent_readers_and_owned_guards_are_individually_visible() {
     let txn = db.begin_write().unwrap();
     assert!(matches!(
         db.try_begin_write(),
-        Err(TransactionError::WouldBlock)
+        Err(redb::TransactionError::WouldBlock)
     ));
     let status = db.snapshot_diagnostics(8);
     assert!(status.writer_active && status.writer_transaction_id.is_some());
@@ -128,7 +129,7 @@ fn concurrent_readers_and_owned_guards_are_individually_visible() {
 
 #[test]
 fn savepoint_transfer_abort_invalidation_and_reopen() {
-    let f = NamedTempFile::new().unwrap();
+    let f = maintenance_support::create_tempfile();
     let db = Database::builder()
         .set_snapshot_tracking(true)
         .create(f.path())
@@ -191,7 +192,7 @@ fn savepoint_transfer_abort_invalidation_and_reopen() {
 
 #[test]
 fn non_durable_frees_are_included_but_ancestors_are_not_readers() {
-    let file = NamedTempFile::new().unwrap();
+    let file = maintenance_support::create_tempfile();
     let db = Database::create(file.path()).unwrap();
     fill(&db);
     let mut txn = db.begin_write().unwrap();

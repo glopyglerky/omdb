@@ -1,5 +1,7 @@
+mod maintenance_support;
+
 use redb::backends::InMemoryBackend;
-use redb::{CommitError, Database, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use std::num::NonZeroUsize;
 use std::ops::Bound::{Excluded, Included, Unbounded};
 
@@ -61,7 +63,7 @@ fn every_match_pattern_and_batch_boundary() {
 fn sparse_batches_resume_after_commit_and_reopen() {
     const DATA: TableDefinition<&str, &[u8]> = TableDefinition::new("payload");
     const POSITION: TableDefinition<(), &str> = TableDefinition::new("cursor");
-    let file = tempfile::NamedTempFile::new().unwrap();
+    let file = maintenance_support::create_tempfile();
     let db = Database::create(file.path()).unwrap();
     let txn = db.begin_write().unwrap();
     {
@@ -116,6 +118,7 @@ fn sparse_batches_resume_after_commit_and_reopen() {
     assert_eq!(table.get("128").unwrap().unwrap().value(), [1u8; 256]);
 }
 
+#[cfg(not(target_os = "wasi"))]
 #[test]
 fn panic_cannot_commit_partial_batch() {
     let db = database();
@@ -136,6 +139,6 @@ fn panic_cannot_commit_partial_batch() {
     }
     assert!(matches!(
         txn.commit(),
-        Err(CommitError::TransactionPoisoned)
+        Err(redb::CommitError::TransactionPoisoned)
     ));
 }

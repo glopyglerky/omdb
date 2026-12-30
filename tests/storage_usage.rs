@@ -1,3 +1,5 @@
+mod maintenance_support;
+
 use redb::backends::InMemoryBackend;
 use redb::{
     CompactionMode, Database, ReadOnlyDatabase, ReadableDatabase, ReadableTable, StorageUsage,
@@ -38,7 +40,7 @@ fn unavailable_blocks_are_unknown_even_if_length_decreases() {
 
 #[test]
 fn reusable_pages_are_distinct_from_fragmentation_and_file_blocks() {
-    let file = NamedTempFile::new().unwrap();
+    let file = maintenance_support::create_tempfile();
     let mut db = Database::create(file.path()).unwrap();
     let txn = db.begin_write().unwrap();
     {
