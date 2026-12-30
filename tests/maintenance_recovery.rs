@@ -27,7 +27,8 @@ struct Interrupt {
     inner: FileBackend,
     point: String,
     active: Arc<AtomicBool>,
-    syncs: AtomicUsize,
+    syncs: Arc<AtomicUsize>,
+    lost_write: AtomicBool,
 }
 
 impl Interrupt {
@@ -51,6 +52,12 @@ impl StorageBackend for Interrupt {
         if self.active.load(Ordering::SeqCst) && self.point == "full" {
             return Err(std::io::Error::from(ErrorKind::StorageFull).into());
         }
+        if self.point.ends_with("-power-loss") && self.syncs.load(Ordering::SeqCst) == 1 {
+            // Lose every write acknowledged since the last successful flush.
+            // Terminate at the next flush, before it can promise durability.
+            self.lost_write.store(true, Ordering::SeqCst);
+            return Ok(());
+        }
         self.inner.write(offset, data)?;
         if data.len() >= PAYLOAD.len() && data.windows(64).any(|window| window == &PAYLOAD[..64]) {
             self.stop("relocation");
@@ -59,7 +66,16 @@ impl StorageBackend for Interrupt {
     }
 
     fn set_len(&self, len: u64) -> Result<(), BackendError> {
-        let shrinking = len < self.inner.len()?;
+        let current = self.inner.len()?;
+        let shrinking = len < current;
+        if self.active.load(Ordering::SeqCst) {
+            if shrinking && self.point == "disconnect" {
+                return Err(std::io::Error::from(ErrorKind::NotConnected).into());
+            }
+            if len > current && self.point == "no-growth" {
+                return Err(std::io::Error::from(ErrorKind::StorageFull).into());
+            }
+        }
         if shrinking {
             self.stop("trim-before");
         }
@@ -71,6 +87,9 @@ impl StorageBackend for Interrupt {
     }
 
     fn sync_data(&self) -> Result<(), BackendError> {
+        if self.lost_write.load(Ordering::SeqCst) {
+            process::exit(STOPPED);
+        }
         self.inner.sync_data()?;
         if self.active.load(Ordering::SeqCst) {
             let sync = self.syncs.fetch_add(1, Ordering::SeqCst) + 1;
@@ -124,11 +143,13 @@ fn interrupt_child() {
         .open(path)
         .unwrap();
     let active = Arc::new(AtomicBool::new(false));
+    let syncs = Arc::new(AtomicUsize::new(0));
     let backend = Interrupt {
         inner: FileBackend::new(file),
         point: point.clone(),
         active: active.clone(),
-        syncs: AtomicUsize::new(0),
+        syncs: syncs.clone(),
+        lost_write: AtomicBool::new(false),
     };
     let mut db = Database::builder()
         .set_cache_size(1024 * 1024)
@@ -164,9 +185,20 @@ fn interrupt_child() {
             CompactionMode::Trim
         };
         let result = db.compact(mode);
-        if point == "full" {
+        if point == "no-growth" {
+            assert!(result.unwrap());
+            assert_eq!(syncs.load(Ordering::SeqCst), 2);
+            process::exit(STOPPED);
+        }
+        if point == "full" || point == "disconnect" {
+            let kind = if point == "full" {
+                ErrorKind::StorageFull
+            } else {
+                assert_eq!(syncs.load(Ordering::SeqCst), 2);
+                ErrorKind::NotConnected
+            };
             assert!(
-                matches!(result, Err(CompactionError::Storage(redb::StorageError::Io(ref err))) if err.kind() == ErrorKind::StorageFull),
+                matches!(result, Err(CompactionError::Storage(redb::StorageError::Io(ref err))) if err.kind() == kind),
                 "{result:?}"
             );
             assert!(db.begin_write().is_err());
@@ -210,12 +242,16 @@ fn interrupted_move_and_compaction_recover() {
     for point in [
         "batch-prepare",
         "batch-publish",
+        "batch-power-loss",
         "trim-prepare",
         "trim-publish",
+        "trim-power-loss",
         "trim-before",
         "trim-after",
         "relocation",
         "full",
+        "disconnect",
+        "no-growth",
     ] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("interrupted.redb");
@@ -227,7 +263,7 @@ fn interrupted_move_and_compaction_recover() {
             .unwrap();
         assert_eq!(status.code(), Some(STOPPED), "{point}");
         match point {
-            "batch-prepare" => verify(&path, 0, false),
+            "batch-prepare" | "batch-power-loss" => verify(&path, 0, false),
             "batch-publish" => verify(&path, 16, true),
             _ => verify(&path, RECORDS - 8, false),
         }
@@ -293,4 +329,61 @@ fn trim_preserves_exclusivity_and_a_restorable_backup() {
             .is_err()
     );
     verify(&backup, 0, false);
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
+#[test]
+fn peer_pins_bound_reclamation_and_block_trim() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shared.redb");
+    let mut builder = Database::builder();
+    builder
+        .set_concurrency_mode(redb::ConcurrencyMode::MultiWriter)
+        .set_snapshot_tracking(true);
+    let mut db = builder.create(&path).unwrap();
+    fill(&db);
+    let peer = builder.open(&path).unwrap();
+    let reader = peer.begin_read().unwrap();
+    remove_prefix(&db);
+    assert_eq!(db.snapshot_diagnostics(1).total, 0);
+    let mut txn = db.try_begin_write().unwrap();
+    let pinned = txn.pinned_space(1024).unwrap();
+    assert_eq!(
+        pinned.oldest_transaction_id,
+        peer.snapshot_diagnostics(1).oldest_transaction_id
+    );
+    assert!(!pinned.truncated);
+    assert!(pinned.bytes >= (RECORDS - 8) * 16384);
+    assert!(matches!(
+        peer.try_begin_write(),
+        Err(redb::TransactionError::WouldBlock)
+    ));
+    txn.abort().unwrap();
+    assert!(matches!(
+        db.compact(CompactionMode::Trim),
+        Err(CompactionError::TransactionInProgress)
+    ));
+    drop(reader);
+    let txn = peer.begin_write().unwrap();
+    let id = txn.persistent_savepoint().unwrap();
+    txn.commit().unwrap();
+    assert!(matches!(
+        db.compact(CompactionMode::Trim),
+        Err(CompactionError::PersistentSavepointExists)
+    ));
+    let status = db.snapshot_diagnostics(1);
+    assert_eq!(
+        status.snapshots[0].kind,
+        redb::SnapshotKind::PersistentSavepoint(id)
+    );
+    assert!(status.snapshots[0].age.is_none());
+    let txn = peer.begin_write().unwrap();
+    assert!(txn.delete_persistent_savepoint(id).unwrap());
+    txn.commit().unwrap();
+    db.compact(CompactionMode::Trim).unwrap();
+    assert_eq!(db.snapshot_diagnostics(0).total, 0);
+    peer.begin_write().unwrap().commit().unwrap();
+    peer.close().unwrap();
+    db.close().unwrap();
+    verify(&path, RECORDS - 8, false);
 }
