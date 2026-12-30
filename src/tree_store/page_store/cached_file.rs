@@ -571,6 +571,15 @@ impl PagedCachedFile {
         self.file.check_failure()
     }
 
+    pub(crate) fn storage_usage(&self) -> Result<crate::StorageUsage> {
+        let _gate = self.file.enter()?;
+        let usage = self.file.file.storage_usage();
+        if usage.is_err() {
+            self.file.latch_failure();
+        }
+        usage.map_err(StorageError::from)
+    }
+
     pub(crate) fn raw_file_len(&self) -> Result<u64> {
         self.file.len()
     }

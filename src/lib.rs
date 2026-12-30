@@ -73,7 +73,7 @@ extern crate alloc;
 
 pub use db::{
     Builder, CacheStats, Database, MultimapTableDefinition, MultimapTableHandle, ReadOnlyDatabase,
-    ReadableDatabase, RepairSession, StorageBackend, TableDefinition, TableHandle,
+    ReadableDatabase, RepairSession, StorageBackend, StorageUsage, TableDefinition, TableHandle,
     UntypedMultimapTableHandle, UntypedTableHandle,
 };
 pub use db::{CompactionMode, ConcurrencyMode};
@@ -94,7 +94,9 @@ pub use table::{
     TableStats, VacantEntry,
 };
 pub use transaction_tracker::{SnapshotDiagnostics, SnapshotInfo, SnapshotKind};
-pub use transactions::{DatabaseStats, Durability, PinnedSpace, ReadTransaction, WriteTransaction};
+pub use transactions::{
+    AllocationStats, DatabaseStats, Durability, PinnedSpace, ReadTransaction, WriteTransaction,
+};
 pub use tree_store::{AccessGuard, AccessGuardMut, AccessGuardMutInPlace, Savepoint};
 pub use types::{Key, MutInPlaceValue, TypeName, Value};
 

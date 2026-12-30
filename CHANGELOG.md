@@ -2,6 +2,14 @@
 
 ## omdb fork - Unreleased
 
+* Report backend length and optional filesystem block allocation with
+  `ReadableDatabase::storage_usage`. Compare samples around exclusive maintenance
+  to measure the reduction in allocated blocks.
+
+* Separate reusable capacity from internal fragmentation in `DatabaseStats`.
+  Use `WriteTransaction::allocation_stats` for capacity and a free-tail estimate
+  without walking the data trees.
+
 * Add bounded snapshot diagnostics and `WriteTransaction::pinned_space` for inspecting
   pending frees protected by readers, savepoints and non-durable commits.
 

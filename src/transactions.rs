@@ -334,6 +334,23 @@ pub struct PinnedSpace {
     pub truncated: bool,
 }
 
+/// Current allocator capacity, independent of the physical blocks used by the backend.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct AllocationStats {
+    /// Bytes in allocated pages, including pending frees and uncommitted allocations.
+    pub allocated_bytes: u64,
+    /// Bytes in free pages available for reuse. A large contiguous allocation may
+    /// still require growth.
+    pub reusable_bytes: u64,
+    /// Super-header and region headers outside the allocation pool.
+    pub header_bytes: u64,
+    /// Length of the free tail that could be trimmed with this exact layout,
+    /// including any removable region headers. Commit work can change this.
+    /// This is neither a guarantee nor a filesystem block estimate.
+    pub estimated_trim_bytes: u64,
+}
+
 /// Informational storage stats about the database
 #[derive(Debug)]
 pub struct DatabaseStats {
@@ -344,6 +361,7 @@ pub struct DatabaseStats {
     pub(crate) stored_leaf_bytes: u64,
     pub(crate) metadata_bytes: u64,
     pub(crate) fragmented_bytes: u64,
+    pub(crate) reusable_bytes: u64,
     pub(crate) page_size: usize,
 }
 
@@ -379,9 +397,25 @@ impl DatabaseStats {
         self.metadata_bytes
     }
 
-    /// Number of bytes consumed by fragmentation, both in data pages and internal metadata tables
+    /// Historical total of internal fragmentation and reusable capacity.
+    /// This is not the amount of space compaction can reclaim.
     pub fn fragmented_bytes(&self) -> u64 {
+        self.internal_fragmented_bytes() + self.reusable_bytes()
+    }
+
+    /// Unused bytes within the pages of the current data and metadata trees.
+    pub fn internal_fragmented_bytes(&self) -> u64 {
         self.fragmented_bytes
+    }
+
+    /// Free allocator capacity in bytes, excluding pending frees.
+    pub fn reusable_bytes(&self) -> u64 {
+        self.reusable_bytes
+    }
+
+    /// Bytes allocated to pages, including those pending reclamation.
+    pub fn allocated_bytes(&self) -> u64 {
+        self.allocated_pages * self.page_size as u64
     }
 
     /// Number of bytes per page
@@ -2651,7 +2685,14 @@ impl WriteTransaction {
         Ok(sample)
     }
 
-    /// Retrieves information about storage usage in the database
+    /// Samples current capacity without reading tables or scanning history.
+    /// Uses one counter per region plus the free tail of the last occupied region.
+    pub fn allocation_stats(&self) -> Result<AllocationStats> {
+        self.mem.allocation_stats()
+    }
+
+    /// Walks all data and system trees to measure storage usage. For capacity
+    /// alone, use [`Self::allocation_stats`].
     ///
     /// Tables currently open in this transaction are reported as of the start of the
     /// transaction; their modifications are reflected once the handle is dropped.
@@ -2667,18 +2708,19 @@ impl WriteTransaction {
         let total_metadata_bytes = data_tree_stats.metadata_bytes()
             + system_tree_stats.metadata_bytes
             + system_tree_stats.stored_leaf_bytes;
-        let total_fragmented = data_tree_stats.fragmented_bytes()
-            + system_tree_stats.fragmented_bytes
-            + self.mem.count_free_pages()? * (self.mem.get_page_size() as u64);
+        let total_fragmented = data_tree_stats.internal_fragmented_bytes()
+            + system_tree_stats.internal_fragmented_bytes();
+        let capacity = self.allocation_stats()?;
 
         Ok(DatabaseStats {
             tree_height: data_tree_stats.tree_height(),
-            allocated_pages: self.mem.count_allocated_pages()?,
+            allocated_pages: capacity.allocated_bytes / self.mem.get_page_size() as u64,
             leaf_pages: data_tree_stats.leaf_pages(),
             branch_pages: data_tree_stats.branch_pages(),
             stored_leaf_bytes: data_tree_stats.stored_bytes(),
             metadata_bytes: total_metadata_bytes,
             fragmented_bytes: total_fragmented,
+            reusable_bytes: capacity.reusable_bytes,
             page_size: self.mem.get_page_size(),
         })
     }

@@ -798,6 +798,7 @@ impl TableTreeMut {
             stored_leaf_bytes: total_stored_bytes,
             metadata_bytes: total_metadata_bytes,
             fragmented_bytes: total_fragmented,
+            reusable_bytes: 0,
             page_size: self.page_allocator.get_page_size(),
         })
     }

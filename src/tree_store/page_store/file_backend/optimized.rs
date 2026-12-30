@@ -295,6 +295,16 @@ impl StorageBackend for FileBackend {
     }
 
     #[cfg(unix)]
+    fn storage_usage(&self) -> Result<crate::StorageUsage, BackendError> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = self.file.metadata()?;
+        Ok(crate::StorageUsage {
+            length: metadata.len(),
+            allocated_block_bytes: metadata.blocks().checked_mul(512),
+        })
+    }
+
+    #[cfg(unix)]
     fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
         self.file.read_exact_at(out, offset)?;
         Ok(())

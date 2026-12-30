@@ -40,6 +40,29 @@ use crate::tree_store::file_backend::FileBackend;
 #[cfg(feature = "logging")]
 use log::{debug, warn};
 
+/// The current size of the backing storage, measured independently of the allocator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StorageUsage {
+    /// Backend length in bytes, including any sparse holes and file headers.
+    pub length: u64,
+    /// Filesystem allocation in bytes when available (Unix file backends use
+    /// `st_blocks * 512`). This can differ from length and include shared extents.
+    pub allocated_block_bytes: Option<u64>,
+}
+
+impl StorageUsage {
+    /// Observed decrease in allocated blocks in bytes between measurements of
+    /// the same file. Returns zero for growth and None for unsupported backends.
+    /// Snapshots, clones or delayed allocation can make volume free space differ.
+    pub fn reclaimed_block_bytes_since(self, before: Self) -> Option<u64> {
+        Some(
+            before
+                .allocated_block_bytes?
+                .saturating_sub(self.allocated_block_bytes?),
+        )
+    }
+}
+
 #[allow(clippy::len_without_is_empty)]
 /// Implements persistent storage for a database.
 ///
@@ -72,6 +95,14 @@ use log::{debug, warn};
 pub trait StorageBackend: 'static + Debug + Send + Sync {
     /// Gets the current length of the storage.
     fn len(&self) -> core::result::Result<u64, BackendError>;
+
+    /// Measures the current length and, if available, allocated block bytes.
+    fn storage_usage(&self) -> core::result::Result<StorageUsage, BackendError> {
+        Ok(StorageUsage {
+            length: self.len()?,
+            allocated_block_bytes: None,
+        })
+    }
 
     /// Reads the specified array of bytes from the storage.
     ///
@@ -635,6 +666,11 @@ pub trait ReadableDatabase: Sealed {
     /// In multi-writer mode, peer savepoint changes are synchronized at the next
     /// write transaction. This never enumerates readers of other handles.
     fn snapshot_diagnostics(&self, limit: usize) -> crate::SnapshotDiagnostics;
+
+    /// Samples the backing storage without opening a transaction or flushing
+    /// buffered writes. Compare samples taken under exclusive ownership to
+    /// attribute a change to a particular maintenance operation.
+    fn storage_usage(&self) -> Result<StorageUsage>;
 }
 
 /// A redb database opened in read-only mode
@@ -704,6 +740,10 @@ impl ReadableDatabase for ReadOnlyDatabase {
 
     fn snapshot_diagnostics(&self, limit: usize) -> crate::SnapshotDiagnostics {
         self.transaction_tracker.snapshot_diagnostics(limit)
+    }
+
+    fn storage_usage(&self) -> Result<StorageUsage> {
+        self.mem.storage_usage()
     }
 }
 
@@ -888,6 +928,10 @@ impl ReadableDatabase for Database {
 
     fn snapshot_diagnostics(&self, limit: usize) -> crate::SnapshotDiagnostics {
         self.transaction_tracker.snapshot_diagnostics(limit)
+    }
+
+    fn storage_usage(&self) -> Result<StorageUsage> {
+        self.mem.storage_usage()
     }
 }
 

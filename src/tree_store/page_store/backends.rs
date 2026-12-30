@@ -50,6 +50,10 @@ impl StorageBackend for ReadOnlyBackend {
         self.inner.len()
     }
 
+    fn storage_usage(&self) -> Result<crate::StorageUsage, BackendError> {
+        self.inner.storage_usage()
+    }
+
     fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
         self.inner.read(offset, out)
     }

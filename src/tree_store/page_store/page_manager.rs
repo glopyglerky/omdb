@@ -2546,14 +2546,39 @@ impl TransactionalMemory {
         Ok(count)
     }
 
-    pub(crate) fn count_free_pages(&self) -> Result<u64> {
-        let state = self.state.lock().unwrap();
-        let mut count = 0u64;
-        for i in 0..state.header.layout().num_regions() {
-            count += u64::from(state.get_region(i).count_free_pages());
-        }
+    pub(crate) fn storage_usage(&self) -> Result<crate::StorageUsage> {
+        self.storage.storage_usage()
+    }
 
-        Ok(count)
+    pub(crate) fn allocation_stats(&self) -> Result<crate::AllocationStats> {
+        self.storage.check_io_errors()?;
+        let state = self.state.lock().or_poisoned()?;
+        let layout = state.header.layout();
+        let free_pages: u64 = state
+            .allocators()
+            .region_allocators
+            .iter()
+            .map(|region| u64::from(region.count_free_pages()))
+            .sum();
+        let reusable_bytes = free_pages * u64::from(self.page_size);
+        // Simulate the maximum trim without resizing or touching the file.
+        let mut trimmed = layout;
+        loop {
+            let last = trimmed.num_regions() - 1;
+            let region = state.get_region(last);
+            let tail = region.trailing_free_pages();
+            if last == 0 || tail < region.len() {
+                trimmed.reduce_last_region(min(tail, region.len() - 1));
+                break;
+            }
+            trimmed.reduce_last_region(tail);
+        }
+        Ok(crate::AllocationStats {
+            allocated_bytes: layout.usable_bytes() - reusable_bytes,
+            reusable_bytes,
+            header_bytes: layout.len() - layout.usable_bytes(),
+            estimated_trim_bytes: layout.len() - trimmed.len(),
+        })
     }
 
     pub(crate) fn get_page_size(&self) -> usize {
