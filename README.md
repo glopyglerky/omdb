@@ -70,12 +70,18 @@ For tables created with the removed `chrono_v0_4` feature, see the [migration gu
 
 ## Development
 
-[`just`](https://github.com/casey/just) and rootless
-[`podman`](https://podman.io/) are required.
-Toolchain setup, dependency vendoring, and `cargo-deny` checks may use network access without
-compiling project dependencies. Other development recipes continue to run on
-the host. Cargo build artifacts are cached in the `redb-sandbox-target` Podman
-volume; remove that volume to force a clean sandbox build.
+For sandboxed builds, use Linux with rootless [Youki](https://github.com/youki-dev/youki),
+delegated memory and PID controllers, Python 3.10+, [just](https://github.com/casey/just),
+cargo-deny, C/C++ build tools, libclang, and the Rust version in `rust-toolchain`
+with Clippy and rustfmt. Run `just test` for the standard checks.
+
+Dependency resolution, vendoring and advisory checks may access the network.
+Compilation and tests run offline with read-only sources, no host home directory,
+an 8 GiB memory limit and a 2,048-task limit. Each invocation shares a private
+target directory across its steps and removes it on exit. Set `TMPDIR` to an
+eligible local volume with room for build outputs. `just bench_containerized`
+builds first and runs the selected executable in a fresh 4 GiB sandbox.
+Use `just test_sandbox` to check both resource limits, isolation and target permissions.
 
 ## Benchmarks
 redb has similar performance to other top embedded key-value stores such as lmdb and rocksdb

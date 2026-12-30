@@ -11,8 +11,8 @@ this repository. Preserve source attribution and licenses.
 ## Setup
 
 `just` is required.
-Several of the justfile targets need rootless Podman. Their Rust toolchain and Linux build
-dependencies are installed in the sandbox image automatically. Other recipes
+The sandbox recipes require rootless Youki and Linux build dependencies.
+See README.md for prerequisites. Other recipes
 run on the host and may require their corresponding Rust tools, targets, and
 system packages locally.
 
@@ -74,7 +74,7 @@ after a successful repair return `Ok` or `Err` without panicking. Run it when ch
 `just bench` runs `redb-bench`'s default benchmark (`redb_benchmark`). Pass a
 different bench name to compare against other engines, e.g.
 `just bench lmdb_benchmark`. `just bench_containerized` runs benchmarks inside
-a memory-limited Docker container (see `Dockerfile.bench`).
+a separate 4 GiB rootless Youki sandbox after compilation.
 
 The benchmarks are split across two crates. `redb-bench` holds the shared harness
 (`src/lib.rs`: the `BenchDatabase` trait family, the workloads, and the redb

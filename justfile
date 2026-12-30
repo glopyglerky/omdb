@@ -1,10 +1,8 @@
-build: pre
-    ./scripts/podman-sandbox.sh 'cargo build --frozen --all-targets --all-features'
-    ./scripts/podman-sandbox.sh 'cargo doc --frozen'
+build: _audit
+    ./scripts/youki-sandbox.py build
 
-build_all: pre_all
-    ./scripts/podman-sandbox.sh 'cargo build --frozen --all --all-targets --all-features'
-    ./scripts/podman-sandbox.sh 'cargo doc --frozen --all --no-deps'
+build_all: _audit
+    ./scripts/youki-sandbox.py build-all
 
 pre: _audit _checks
 
@@ -15,7 +13,7 @@ _audit:
     cargo fmt --all -- --check
 
 _checks:
-    ./scripts/podman-sandbox.sh 'just _checks_no_sandbox'
+    ./scripts/youki-sandbox.py check
 
 _checks_no_sandbox:
     cargo clippy --all-targets --all-features
@@ -25,7 +23,7 @@ pre_all: _audit _checks_all
 pre_all_no_sandbox: _audit _checks_all_no_sandbox
 
 _checks_all:
-    ./scripts/podman-sandbox.sh 'just _checks_all_no_sandbox'
+    ./scripts/youki-sandbox.py check-all
 
 _checks_all_no_sandbox:
     cargo clippy --all --all-targets --all-features
@@ -48,19 +46,19 @@ install_py: pre_no_sandbox
 fuzz_py seconds='600': install_py
     uv run --project ./crates/redb-python python ./crates/redb-python/test/fuzz.py --seconds {{seconds}}
 
-test: pre
-    ./scripts/podman-sandbox.sh 'RUST_BACKTRACE=1 cargo test --frozen --all-features'
+test_sandbox:
+    ./scripts/youki-sandbox.py probe
 
-test_all: build_all
-    ./scripts/podman-sandbox.sh 'RUST_BACKTRACE=1 cargo test --frozen --all --all-features'
+test: _audit
+    ./scripts/youki-sandbox.py test
+
+test_all: _audit
+    ./scripts/youki-sandbox.py test-all
 
 test_all_no_sandbox: pre_all_no_sandbox
     cargo build --frozen --all --all-targets --all-features
     cargo doc --frozen --all --no-deps
     RUST_BACKTRACE=1 cargo test --frozen --all --all-features
-
-clear_podman_cache:
-    podman volume rm --force redb-sandbox-target
 
 build_no_std:
     rustup target add thumbv7em-none-eabihf
@@ -87,15 +85,11 @@ coverage:
     rustup component add llvm-tools-preview
     RUST_BACKTRACE=1 cargo llvm-cov --all-features
 
-bench bench='redb_benchmark': pre
-    ./scripts/podman-sandbox.sh 'REDB_BENCHMARK_DIR=/scratch cargo bench --frozen -p redb-bench -p redb-bench-compare --bench {{bench}}'
+bench bench='redb_benchmark': _audit
+    ./scripts/youki-sandbox.py bench {{quote(bench)}}
 
-build_bench_container:
-    docker build -t redb-bench:latest -f Dockerfile.bench .
-
-bench_containerized bench='lmdb_benchmark': build_bench_container
-    # Exec the binary directly, because at low memory limits there may not be enough to invoke cargo & rustc
-    docker run --rm -it --memory=4g redb-bench:latest bash -c "cd /code/redb && ./target/release/deps/{{bench}}-*"
+bench_containerized bench='lmdb_benchmark': _audit
+    ./scripts/youki-sandbox.py bench-limited {{quote(bench)}}
 
 watch +args='test':
     cargo watch --clear --exec "{{args}}"
