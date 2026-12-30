@@ -2,6 +2,9 @@
 
 ## omdb fork - Unreleased
 
+* Backport upstream redb's fix for `try_begin_write()` waiting for the header lock
+  in multi-writer mode. A busy header now returns `TransactionError::WouldBlock`.
+
 * Include the complete RuVector source snapshot at `39a104e50388d41837f86e4001096a01927e1728`
   under `upstream/ruvector`, with its original notices and pinned external submodules.
   Keep it outside the redb workspace and published package. This is a source import,
