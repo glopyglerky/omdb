@@ -1,7 +1,7 @@
-ARG RUST_VERSION
-FROM docker.io/library/rust:${RUST_VERSION}-bookworm
+# Bootstrap rustup from a published image even when the compiler is newer than Docker Hub.
+FROM docker.io/library/rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d
 
-ARG RUST_VERSION
+ARG OMDB_RUST_VERSION
 
 ARG DEBIAN_FRONTEND=noninteractive
 
@@ -9,12 +9,13 @@ RUN apt-get update \
     && apt-get install --no-install-recommends --yes libclang-dev \
     && rm -rf /var/lib/apt/lists/*
 
-RUN rustup component add clippy rustfmt \
-    && cargo install --locked --version 1.36.0 just \
-    && cargo install --locked --version 0.20.2 cargo-deny \
+RUN rustup toolchain install "${OMDB_RUST_VERSION}" --profile minimal --component clippy,rustfmt --no-self-update && rustup default "${OMDB_RUST_VERSION}" \
+    && cargo install --locked --version 1.60.0 just \
+    && cargo install --locked --version 0.22.3 cargo-deny \
     && rm -rf /usr/local/cargo/git /usr/local/cargo/registry
 
-ENV RUSTUP_TOOLCHAIN=${RUST_VERSION}
+ENV RUSTUP_TOOLCHAIN=${OMDB_RUST_VERSION}
+RUN test "$(rustc --version | cut -d " " -f2)" = "$OMDB_RUST_VERSION"
 
 WORKDIR /workspace
 

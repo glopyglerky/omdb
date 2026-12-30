@@ -77,8 +77,8 @@ impl RegionTracker {
 
     pub(crate) fn mark_free(&mut self, order: u8, region: u32) {
         let order: usize = order.into();
-        for i in 0..=order {
-            self.order_trackers[i].clear(region);
+        for tracker in &mut self.order_trackers[..=order] {
+            tracker.clear(region);
         }
     }
 

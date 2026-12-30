@@ -335,7 +335,7 @@ impl<'a, K: Key + 'static, V: Value + 'static> TableDefinition<'a, K, V> {
     /// this is checked at compile time, but callers that build the name at
     /// runtime are responsible for ensuring it is non-empty.
     pub const fn new(name: &'a str) -> Self {
-        assert!(!name.is_empty());
+        assert!(!name.is_empty(), "assertion failed: !name.is_empty()");
         Self {
             name,
             _key_type: PhantomData,
@@ -395,7 +395,7 @@ impl<'a, K: Key + 'static, V: Key + 'static> MultimapTableDefinition<'a, K, V> {
     /// this is checked at compile time, but callers that build the name at
     /// runtime are responsible for ensuring it is non-empty.
     pub const fn new(name: &'a str) -> Self {
-        assert!(!name.is_empty());
+        assert!(!name.is_empty(), "assertion failed: !name.is_empty()");
         Self {
             name,
             _key_type: PhantomData,
@@ -776,9 +776,9 @@ impl ReadOnlyDatabase {
         let concurrency_mode = builder.concurrency_mode;
         let check_integrity = builder.check_integrity_on_open;
         #[cfg(feature = "logging")]
-        let file_path = format!("{:?}", &file);
+        let file_path = format!("{file:?}");
         #[cfg(feature = "logging")]
-        debug!("Opening database in read-only {:?}", &file_path);
+        debug!("Opening database in read-only {file_path:?}");
         let (mem, _writer_lock) = TransactionalMemory::new(
             Box::new(ReadOnlyBackend::new(file)),
             false,
@@ -814,10 +814,7 @@ impl ReadOnlyDatabase {
                 Some(tree) => mem.load_allocator_state(&tree)?,
                 None => {
                     #[cfg(feature = "logging")]
-                    warn!(
-                        "Database {:?} not shutdown cleanly. Repair required",
-                        &file_path
-                    );
+                    warn!("Database {file_path:?} not shutdown cleanly. Repair required");
                     return Err(DatabaseError::RepairAborted);
                 }
             }
@@ -1887,9 +1884,9 @@ impl Database {
         let check_integrity_on_open = builder.check_integrity_on_open;
         let repair_callback = builder.repair_callback.as_ref();
         #[cfg(feature = "logging")]
-        let file_path = format!("{:?}", &file);
+        let file_path = format!("{file:?}");
         #[cfg(feature = "logging")]
-        debug!("Opening database {:?}", &file_path);
+        debug!("Opening database {file_path:?}");
         // The open runs under this lock, which the multi-writer open took for the header read
         // below and the repair after it, and which the transactions it runs are lent
         let (mem, writer_lock) = TransactionalMemory::new(
@@ -1931,12 +1928,9 @@ impl Database {
         } else {
             #[cfg(feature = "logging")]
             if check_integrity_on_open {
-                debug!(
-                    "Integrity check of database {:?} requested. Repairing",
-                    &file_path
-                );
+                debug!("Integrity check of database {file_path:?} requested. Repairing");
             } else {
-                warn!("Database {:?} not shutdown cleanly. Repairing", &file_path);
+                warn!("Database {file_path:?} not shutdown cleanly. Repairing");
             }
             let mut handle = RepairSession::new(0.0);
             repair_callback(&mut handle);
@@ -2697,7 +2691,7 @@ mod test {
         fn decrement_countdown(&self) -> Result<(), std::io::Error> {
             if self
                 .countdown
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |x| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |x| {
                     if x > 0 { Some(x - 1) } else { None }
                 })
                 .is_err()
@@ -4517,7 +4511,7 @@ mod active_transaction_test {
         let tmpfile = crate::create_tempfile();
         let db = create(tmpfile.path(), ConcurrencyMode::MultiWriter);
         let probe = probe(tmpfile.path());
-        assert!(held_ids(&probe).is_empty());
+        assert_eq!(held_ids(&probe), [] as [u64; 0]);
 
         let read = db.begin_read().unwrap();
         assert_eq!(
@@ -4775,7 +4769,7 @@ mod active_transaction_test {
         let tmpfile = crate::create_tempfile();
         let db = create(tmpfile.path(), ConcurrencyMode::SingleWriter);
         let probe = probe(tmpfile.path());
-        assert!(held_ids(&probe).is_empty());
+        assert_eq!(held_ids(&probe), [] as [u64; 0]);
 
         let write = db.begin_write().unwrap();
         let savepoint = write.ephemeral_savepoint().unwrap();
@@ -4823,7 +4817,7 @@ mod active_transaction_test {
         let read = db.begin_read().unwrap();
         assert_eq!(held_ids(&probe).len(), 1);
         drop(read);
-        assert!(held_ids(&probe).is_empty());
+        assert_eq!(held_ids(&probe), [] as [u64; 0]);
 
         let write = db.begin_write().unwrap();
         assert!(write.delete_persistent_savepoint(savepoint).unwrap());
@@ -4833,7 +4827,7 @@ mod active_transaction_test {
             None,
             "the deleted savepoint kept its reference"
         );
-        assert!(held_ids(&probe).is_empty());
+        assert_eq!(held_ids(&probe), [] as [u64; 0]);
     }
 
     /// The same for a savepoint this handle adopted rather than created: the open syncs the

@@ -453,7 +453,7 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
         #[cfg(feature = "logging")]
         trace!(
             "Btree(root={:?}): Inserting {:?} with value of length {}",
-            &self.root,
+            self.root,
             key,
             V::as_bytes(value).as_ref().len()
         );
@@ -487,7 +487,7 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
             &fake_allocated_pages,
         );
         operation.insert_inplace(key, value)?;
-        assert!(fake_freed_pages.is_empty());
+        assert_eq!(fake_freed_pages.len(), 0);
         Ok(())
     }
 
@@ -513,7 +513,7 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
 
     pub(crate) fn remove(&mut self, key: &K::SelfType<'_>) -> Result<Option<AccessGuard<'_, V>>> {
         #[cfg(feature = "logging")]
-        trace!("Btree(root={:?}): Deleting {:?}", &self.root, key);
+        trace!("Btree(root={:?}): Deleting {:?}", self.root, key);
         let mut operation: MutateHelper<'_, '_, K, V> = MutateHelper::new(
             &mut self.root,
             &self.page_allocator,
@@ -880,7 +880,7 @@ impl<K: Key + 'static, V: MutInPlaceValue + 'static> BtreeMut<K, V> {
         #[cfg(feature = "logging")]
         trace!(
             "Btree(root={:?}): Inserting {:?} with {} reserved bytes for the value",
-            &self.root, key, value_length
+            self.root, key, value_length
         );
         let mut value = vec![0u8; value_length];
         V::initialize(&mut value);

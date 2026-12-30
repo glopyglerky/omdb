@@ -18,7 +18,7 @@ rand = "0.10.1"
 tempfile = "3.5.0"
 heed = { version = "0.22", default-features = false }
 rocksdb = { version = "0.24.0", default-features = false, features = ["bindgen-runtime"] }
-fjall = "=3.1.6"
+fjall = "=3.1.13"
 rusqlite = { version = "0.41.0", features = ["bundled"] }
 ctrlc = "3.2.3"
 env_logger = "0.11"

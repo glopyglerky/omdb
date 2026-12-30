@@ -66,6 +66,8 @@ filesystem, so storage is supplied by implementing `StorageBackend`, which repor
 `Builder::open_read_only_with_backend()`. The `uuid` feature requires std, and `cache_metrics`
 requires a target with 64-bit atomics.
 
+For tables created with the removed `chrono_v0_4` feature, see the [migration guide](docs/chrono-migration.md).
+
 ## Development
 
 [`just`](https://github.com/casey/just) and rootless

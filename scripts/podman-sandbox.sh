@@ -22,7 +22,7 @@ podman build \
     --file Containerfile.sandbox \
     --network=private \
     --pull=missing \
-    --build-arg "RUST_VERSION=$RUST_VERSION" \
+    --build-arg "OMDB_RUST_VERSION=$RUST_VERSION" \
     --tag "$IMAGE" \
     .
 

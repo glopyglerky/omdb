@@ -266,7 +266,7 @@ impl StorageBackend for FailingBackend {
     fn sync_data(&self) -> Result<(), BackendError> {
         let exhausted = self
             .syncs_left
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                 left.checked_sub(1)
             })
             .is_err();

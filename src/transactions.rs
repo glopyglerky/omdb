@@ -94,8 +94,11 @@ impl<'a> PageList<'a> {
             return Err(StorageError::unreachable("Truncated free page list"));
         };
         Ok(entries
-            .chunks_exact(PageNumber::serialized_size())
-            .map(|entry| PageNumber::from_le_bytes(entry.try_into().unwrap())))
+            .as_chunks::<{ PageNumber::serialized_size() }>()
+            .0
+            .iter()
+            .copied()
+            .map(PageNumber::from_le_bytes))
     }
 }
 
@@ -280,7 +283,7 @@ pub struct SystemTableDefinition<'a, K: Key + 'static, V: Value + 'static> {
 
 impl<'a, K: Key + 'static, V: Value + 'static> SystemTableDefinition<'a, K, V> {
     pub const fn new(name: &'a str) -> Self {
-        assert!(!name.is_empty());
+        assert!(!name.is_empty(), "assertion failed: !name.is_empty()");
         Self {
             name,
             _key_type: PhantomData,
@@ -2814,6 +2817,7 @@ impl Drop for WriteTransaction {
 pub struct ReadTransaction {
     mem: Arc<TransactionalMemory>,
     tree: TableTree,
+    root_checksum: Option<u128>,
 }
 
 impl ReadTransaction {
@@ -2826,9 +2830,20 @@ impl ReadTransaction {
         let resolver = PageResolver::new(mem.clone());
         Ok(Self {
             mem,
+            root_checksum: root_page.map(|root| root.checksum),
             tree: TableTree::new(root_page, PageHint::Clean, guard, resolver)
                 .map_err(TransactionError::Storage)?,
         })
+    }
+
+    /// The committed version and data-root checksum captured by this reader.
+    ///
+    /// Only compare identities for snapshots of the same database file.
+    pub fn snapshot_identity(&self) -> (u64, Option<u128>) {
+        (
+            self.tree.transaction_guard().id().raw_id(),
+            self.root_checksum,
+        )
     }
 
     /// Open the given table
