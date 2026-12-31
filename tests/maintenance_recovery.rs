@@ -136,10 +136,11 @@ fn interrupt_child() {
         return;
     };
     let point = std::env::var("REDB_MAINTENANCE_TEST_POINT").unwrap();
+    let legacy = std::env::var_os("REDB_MAINTENANCE_TEST_LEGACY").is_some();
     let file = OpenOptions::new()
         .read(true)
         .write(true)
-        .create_new(true)
+        .create_new(!legacy)
         .open(path)
         .unwrap();
     let active = Arc::new(AtomicBool::new(false));
@@ -155,7 +156,9 @@ fn interrupt_child() {
         .set_cache_size(1024 * 1024)
         .create_with_backend(backend)
         .unwrap();
-    fill(&db);
+    if !legacy {
+        fill(&db);
+    }
     if point.starts_with("batch-") {
         let mut txn = db.begin_write().unwrap();
         txn.set_two_phase_commit(true);
@@ -178,6 +181,19 @@ fn interrupt_child() {
         txn.commit().unwrap();
     } else {
         remove_prefix(&db);
+        if legacy {
+            // A closed legacy file has no growth reserve. Move the survivors
+            // into reusable low pages so truncation has a real free tail.
+            let txn = db.begin_write().unwrap();
+            {
+                let mut table = txn.open_table(DATA).unwrap();
+                for key in RECORDS - 8..RECORDS {
+                    table.insert(key, PAYLOAD).unwrap();
+                }
+            }
+            txn.commit().unwrap();
+            db.begin_write().unwrap().commit().unwrap();
+        }
         active.store(true, Ordering::SeqCst);
         let mode = if point == "relocation" {
             CompactionMode::Balanced
@@ -269,6 +285,169 @@ fn interrupted_move_and_compaction_recover() {
         }
         eprintln!("verified recovery at {point}");
     }
+}
+
+#[test]
+fn v2_upgrade_recovers_interrupted_maintenance_and_preserves_downgrade() {
+    use redb2_6::ReadableTableMetadata as _;
+
+    const OLD_DATA: redb2_6::TableDefinition<u64, &[u8]> = redb2_6::TableDefinition::new("data");
+    const OLD_DEST: redb2_6::TableDefinition<u64, &[u8]> =
+        redb2_6::TableDefinition::new("destination");
+    const OLD_CURSOR: redb2_6::TableDefinition<(), u64> = redb2_6::TableDefinition::new("position");
+
+    let dir = tempfile::tempdir().unwrap();
+    let backup = dir.path().join("v2-backup.redb");
+    {
+        // The default in 2.6 is v2. Do not substitute a freshly created v3 file.
+        let db = redb2_6::Database::create(&backup).unwrap();
+        let mut txn = db.begin_write().unwrap();
+        txn.set_two_phase_commit(true);
+        {
+            let mut table = txn.open_table(OLD_DATA).unwrap();
+            for key in 0..RECORDS {
+                table.insert(key, PAYLOAD).unwrap();
+            }
+        }
+        txn.open_table(OLD_DEST).unwrap();
+        txn.open_table(OLD_CURSOR).unwrap();
+        txn.commit().unwrap();
+    }
+    let original = fs::read(&backup).unwrap();
+    assert!(matches!(
+        Database::open(&backup),
+        Err(redb::DatabaseError::UpgradeRequired(2))
+    ));
+    assert!(matches!(
+        Database::builder()
+            .set_check_integrity_on_open(true)
+            .open_read_only(&backup),
+        Err(redb::DatabaseError::UpgradeRequired(2))
+    ));
+    assert_eq!(fs::read(&backup).unwrap(), original);
+
+    let upgraded = dir.path().join("upgraded.redb");
+    fs::copy(&backup, &upgraded).unwrap();
+    {
+        let mut db = redb2_6::Database::open(&upgraded).unwrap();
+        assert!(db.upgrade().unwrap());
+        assert!(!db.upgrade().unwrap());
+        assert!(db.check_integrity().unwrap());
+    }
+    verify(&upgraded, 0, false);
+
+    for point in [
+        "trim-prepare",
+        "trim-publish",
+        "trim-power-loss",
+        "trim-before",
+        "trim-after",
+        "full",
+        "disconnect",
+        "no-growth",
+    ] {
+        let path = dir.path().join(format!("{point}.redb"));
+        fs::copy(&upgraded, &path).unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "interrupt_child", "--nocapture"])
+            .env("REDB_MAINTENANCE_TEST_FILE", &path)
+            .env("REDB_MAINTENANCE_TEST_POINT", point)
+            .env("REDB_MAINTENANCE_TEST_LEGACY", "1")
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(STOPPED), "{point}");
+        let interrupted = fs::read(&path).unwrap();
+        assert!(matches!(
+            Database::builder()
+                .set_check_integrity_on_open(true)
+                .open_read_only(&path),
+            Err(redb::DatabaseError::RepairAborted)
+                | Err(redb::DatabaseError::Storage(redb::StorageError::Corrupted(
+                    _
+                )))
+        ));
+        assert_eq!(fs::read(&path).unwrap(), interrupted);
+        verify(&path, RECORDS - 8, false);
+
+        // Export to v2 rather than opening the modified v3 file with 2.6:
+        // newer allocator metadata is not an in-place downgrade contract.
+        let downgraded = dir.path().join(format!("{point}-v2.redb"));
+        {
+            let current = redb::ReadOnlyDatabase::open(&path).unwrap();
+            let read = current.begin_read().unwrap();
+            let source = read.open_table(DATA).unwrap();
+            let old = redb2_6::Database::create(&downgraded).unwrap();
+            let mut next = RECORDS - 8;
+            while next < RECORDS {
+                let txn = old.begin_write().unwrap();
+                {
+                    let mut table = txn.open_table(OLD_DATA).unwrap();
+                    // Bound each export transaction independently of database size.
+                    for key in next..(next + 2).min(RECORDS) {
+                        let value = source.get(key).unwrap().unwrap();
+                        table.insert(key, value.value()).unwrap();
+                    }
+                }
+                txn.open_table(OLD_DEST).unwrap();
+                txn.open_table(OLD_CURSOR).unwrap();
+                txn.commit().unwrap();
+                next += 2;
+            }
+        }
+        {
+            let mut db = redb2_6::Database::open(&downgraded).unwrap();
+            assert!(db.check_integrity().unwrap());
+            {
+                let txn = db.begin_read().unwrap();
+                let table = txn.open_table(OLD_DATA).unwrap();
+                assert_eq!(table.len().unwrap(), 8);
+                for key in 0..RECORDS {
+                    assert_eq!(
+                        table.get(key).unwrap().as_ref().map(|v| v.value()),
+                        (key >= RECORDS - 8).then_some(PAYLOAD)
+                    );
+                }
+                assert_eq!(txn.open_table(OLD_DEST).unwrap().len().unwrap(), 0);
+                assert_eq!(txn.open_table(OLD_CURSOR).unwrap().len().unwrap(), 0);
+            }
+            let txn = db.begin_write().unwrap();
+            txn.open_table(OLD_DATA)
+                .unwrap()
+                .insert(RECORDS, PAYLOAD)
+                .unwrap();
+            txn.commit().unwrap();
+            // Prove the exported file really was v2, then round-trip the old write.
+            assert!(db.upgrade().unwrap());
+        }
+        let db = Database::open(&downgraded).unwrap();
+        assert_eq!(
+            db.begin_read()
+                .unwrap()
+                .open_table(DATA)
+                .unwrap()
+                .get(RECORDS)
+                .unwrap()
+                .unwrap()
+                .value(),
+            PAYLOAD
+        );
+        db.close().unwrap();
+        eprintln!("verified v2 upgrade, recovery and exported v2 read/write downgrade at {point}");
+    }
+
+    let restored = dir.path().join("restored-v2.redb");
+    fs::copy(&backup, &restored).unwrap();
+    {
+        let mut db = redb2_6::Database::open(&restored).unwrap();
+        assert!(db.check_integrity().unwrap());
+        let txn = db.begin_read().unwrap();
+        let table = txn.open_table(OLD_DATA).unwrap();
+        assert_eq!(table.len().unwrap(), RECORDS);
+        for key in 0..RECORDS {
+            assert_eq!(table.get(key).unwrap().unwrap().value(), PAYLOAD);
+        }
+    }
+    assert_eq!(fs::read(&backup).unwrap(), original);
 }
 
 #[test]

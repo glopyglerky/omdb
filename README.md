@@ -47,6 +47,23 @@ Stable and maintained.
 The file format is stable, and a reasonable effort will be made to provide an upgrade path if there
 are any future changes to it.
 
+### Upgrades and recovery
+
+Current versions require file format v3. To migrate a v2 database, stop its writer,
+retain a closed-file backup and the older executable, then use redb 2.6's
+`Database::upgrade()` on a copy. Verify the upgraded copy and its data before
+replacing the original. After interrupted maintenance, a checked read-only open
+can refuse the file because repair is required; use a checked writable open to
+recover it before serving reads.
+
+Forward compatibility does not guarantee in-place downgrade. In particular,
+redb 2.6 can panic on newer allocator metadata in a modified v3 file. Restore the
+pre-upgrade backup for rollback, or export the current records into a separate
+database created by the older version to retain subsequent changes. Validate
+the exported types, records and integrity with that version before switching.
+The maintenance recovery tests exercise this path with primitive table types;
+they do not establish downgrade compatibility for every value encoding.
+
 ## Features
 * Zero-copy, thread-safe, `BTreeMap` based API
 * Fully ACID-compliant transactions
