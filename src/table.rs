@@ -1,10 +1,7 @@
-#[cfg(feature = "experimental-api-5")]
 use crate::KeyRange;
 use crate::db::TransactionGuard;
 use crate::sealed::Sealed;
 use crate::sync::Mutex;
-#[cfg(not(feature = "experimental-api-5"))]
-use crate::tree_store::encode_bounds;
 use crate::tree_store::{
     AccessGuardMutInPlace, Btree, BtreeCursor, BtreeCursorMut, BtreeCursorRange, BtreeExtractIf,
     BtreeHeader, BtreeMut, MAX_PAIR_LENGTH, MAX_VALUE_LENGTH, PageAllocator, PageHint, PageNumber,
@@ -19,11 +16,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::borrow::Borrow;
 use core::fmt::{Debug, Formatter};
-#[cfg(not(feature = "experimental-api-5"))]
-use core::marker::PhantomData;
 use core::ops::Bound;
-#[cfg(not(feature = "experimental-api-5"))]
-use core::ops::RangeBounds;
 
 /// Informational storage stats about a table
 #[derive(Debug)]
@@ -69,6 +62,33 @@ impl TableStats {
     }
 }
 
+/// The result of one bounded deletion pass. Does not borrow the table or transaction.
+#[derive(Debug)]
+pub struct DeleteBatch<K: Key + 'static> {
+    pub(crate) examined: usize,
+    pub(crate) removed: usize,
+    pub(crate) last_key: Option<Vec<u8>>,
+    pub(crate) key_type: core::marker::PhantomData<K>,
+}
+
+impl<K: Key + 'static> DeleteBatch<K> {
+    /// Number of entries tested, including entries kept by the predicate.
+    pub fn examined(&self) -> usize {
+        self.examined
+    }
+
+    /// Number of entries removed from this write transaction.
+    pub fn removed(&self) -> usize {
+        self.removed
+    }
+
+    /// Last key examined if the budget was consumed. Use it as an excluded lower
+    /// bound with the same upper bound. The final batch may be empty.
+    pub fn resume_after(&self) -> Option<K::SelfType<'_>> {
+        self.last_key.as_deref().map(K::from_bytes)
+    }
+}
+
 /// A table containing key-value mappings
 pub struct Table<'txn, K: Key + 'static, V: Value + 'static> {
     name: String,
@@ -82,25 +102,26 @@ impl<K: Key + 'static, V: Value + 'static> TableHandle for Table<'_, K, V> {
     }
 }
 
-struct RetainPanicGuard<'txn> {
+// Poisons the transaction if a panic unwinds through an operation that is not atomic
+pub(crate) struct PanicGuard<'txn> {
     transaction: &'txn WriteTransaction,
     disarmed: bool,
 }
 
-impl<'txn> RetainPanicGuard<'txn> {
-    fn new(transaction: &'txn WriteTransaction) -> Self {
+impl<'txn> PanicGuard<'txn> {
+    pub(crate) fn new(transaction: &'txn WriteTransaction) -> Self {
         Self {
             transaction,
             disarmed: false,
         }
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.disarmed = true;
     }
 }
 
-impl Drop for RetainPanicGuard<'_> {
+impl Drop for PanicGuard<'_> {
     fn drop(&mut self) {
         if !self.disarmed && crate::panicking() {
             self.transaction.poison();
@@ -131,7 +152,7 @@ impl<'txn, K: Key + 'static, V: Value + 'static> Table<'txn, K, V> {
     }
 
     #[allow(dead_code)]
-    #[cfg(not(redb_no_std))]
+    #[cfg(feature = "std")]
     pub(crate) fn print_debug(&self, include_values: bool) -> Result {
         self.tree.print_debug(include_values)
     }
@@ -154,27 +175,6 @@ impl<'txn, K: Key + 'static, V: Value + 'static> Table<'txn, K, V> {
         self.tree.pop_last()
     }
 
-    /// Applies `predicate` to all key-value pairs. All entries for which
-    /// `predicate` evaluates to `true` are returned in an iterator, and those which are read from the iterator are removed
-    ///
-    /// Note: values not read from the iterator will not be removed
-    ///
-    /// If the iterator returns an error, later calls keep returning an error
-    /// (the failure is not recoverable). Entries already yielded stay
-    /// removed; if finalizing their removal fails too, the write transaction
-    /// is poisoned and cannot be committed.
-    ///
-    /// The predicate must not panic. If it panics, the write transaction is
-    /// poisoned and [`crate::WriteTransaction::commit`] will return
-    /// [`crate::CommitError::TransactionPoisoned`].
-    #[cfg(not(feature = "experimental-api-5"))]
-    pub fn extract_if<F: for<'f> FnMut(K::SelfType<'f>, V::SelfType<'f>) -> bool>(
-        &mut self,
-        predicate: F,
-    ) -> Result<ExtractIf<'_, K, V, F>> {
-        self.extract_in_bounds(Bound::Unbounded, Bound::Unbounded, predicate)
-    }
-
     /// Applies `predicate` to all key-value pairs in the specified range. All entries for which
     /// `predicate` evaluates to `true` are returned in an iterator, and those which are read from the iterator are removed
     ///
@@ -190,7 +190,6 @@ impl<'txn, K: Key + 'static, V: Value + 'static> Table<'txn, K, V> {
     /// [`crate::CommitError::TransactionPoisoned`].
     ///
     /// Pass `..` as the range to visit the whole table.
-    #[cfg(feature = "experimental-api-5")]
     pub fn extract_if<F: for<'f> FnMut(K::SelfType<'f>, V::SelfType<'f>) -> bool>(
         &mut self,
         range: impl KeyRange<K>,
@@ -200,30 +199,34 @@ impl<'txn, K: Key + 'static, V: Value + 'static> Table<'txn, K, V> {
         self.extract_in_bounds(lower, upper, predicate)
     }
 
-    /// Applies `predicate` to all key-value pairs in the specified range. All entries for which
-    /// `predicate` evaluates to `true` are returned in an iterator, and those which are read from the iterator are removed
+    /// Visits at most `limit` entries in ascending key order, removing matches.
     ///
-    /// Note: values not read from the iterator will not be removed
+    /// Unlike `extract_if(...).take(n)`, the budget covers nonmatches too. Only
+    /// one continuation key is copied. Keep the original upper bound and use
+    /// [`DeleteBatch::resume_after`] after a successful commit. Inserts behind
+    /// the cursor must be picked up on a later pass. To make progress durable,
+    /// save the cursor in another table in the same transaction.
     ///
-    /// If the iterator returns an error, later calls keep returning an error
-    /// (the failure is not recoverable). Entries already yielded stay
-    /// removed; if finalizing their removal fails too, the write transaction
-    /// is poisoned and cannot be committed.
-    ///
-    /// The predicate must not panic. If it panics, the write transaction is
-    /// poisoned and [`crate::WriteTransaction::commit`] will return
-    /// [`crate::CommitError::TransactionPoisoned`].
-    #[cfg(not(feature = "experimental-api-5"))]
-    pub fn extract_from_if<'a, KR, F: for<'f> FnMut(K::SelfType<'f>, V::SelfType<'f>) -> bool>(
+    /// A storage error or a panic in the predicate poisons this transaction.
+    /// The budget bounds predicate calls, not the size of individual entries
+    /// or work performed by the predicate or by commit.
+    pub fn delete_batch(
         &mut self,
-        range: impl RangeBounds<KR> + 'a,
-        predicate: F,
-    ) -> Result<ExtractIf<'_, K, V, F>>
-    where
-        KR: Borrow<K::SelfType<'a>> + 'a,
-    {
-        let (lower, upper) = encode_bounds::<K, KR, _>(&range);
-        self.extract_in_bounds(lower, upper, predicate)
+        range: impl KeyRange<K>,
+        limit: core::num::NonZeroUsize,
+        predicate: impl for<'f> FnMut(K::SelfType<'f>, V::SelfType<'f>) -> bool,
+    ) -> Result<DeleteBatch<K>> {
+        let (lower, upper) = range.key_bounds();
+        let mut guard = PanicGuard::new(self.transaction);
+        let result = self
+            .tree
+            .extract_from_bounds(lower, upper, predicate)
+            .and_then(|iter| iter.delete_batch(limit.get()));
+        guard.disarm();
+        if result.is_err() {
+            self.transaction.poison();
+        }
+        result
     }
 
     fn range_in_bounds(
@@ -267,7 +270,6 @@ impl<'txn, K: Key + 'static, V: Value + 'static> Table<'txn, K, V> {
     /// poisoned and [`crate::WriteTransaction::commit`] will return
     /// [`crate::CommitError::TransactionPoisoned`].
     ///
-    #[cfg(feature = "experimental-api-5")]
     pub fn retain_in<F: for<'f> FnMut(K::SelfType<'f>, V::SelfType<'f>) -> bool>(
         &mut self,
         range: impl KeyRange<K>,
@@ -277,33 +279,13 @@ impl<'txn, K: Key + 'static, V: Value + 'static> Table<'txn, K, V> {
         self.retain_in_bounds(lower, upper, predicate)
     }
 
-    /// Applies `predicate` to all key-value pairs in the range `start..end`. All entries for which
-    /// `predicate` evaluates to `false` are removed.
-    ///
-    /// The predicate must not panic. If it panics, the write transaction is
-    /// poisoned and [`crate::WriteTransaction::commit`] will return
-    /// [`crate::CommitError::TransactionPoisoned`].
-    ///
-    #[cfg(not(feature = "experimental-api-5"))]
-    pub fn retain_in<'a, KR, F: for<'f> FnMut(K::SelfType<'f>, V::SelfType<'f>) -> bool>(
-        &mut self,
-        range: impl RangeBounds<KR> + 'a,
-        predicate: F,
-    ) -> Result
-    where
-        KR: Borrow<K::SelfType<'a>> + 'a,
-    {
-        let (lower, upper) = encode_bounds::<K, KR, _>(&range);
-        self.retain_in_bounds(lower, upper, predicate)
-    }
-
     fn retain_in_bounds<F: for<'f> FnMut(K::SelfType<'f>, V::SelfType<'f>) -> bool>(
         &mut self,
         lower: Bound<Vec<u8>>,
         upper: Bound<Vec<u8>>,
         predicate: F,
     ) -> Result {
-        let mut panic_guard = RetainPanicGuard::new(self.transaction);
+        let mut panic_guard = PanicGuard::new(self.transaction);
         let mut poisoned = false;
         let result = self
             .tree
@@ -438,33 +420,7 @@ impl<'txn, K: Key + 'static, V: Value + 'static> Table<'txn, K, V> {
     /// lookup that a `get` followed by `insert` would require when updating a value.
     ///
     /// [`BTreeMap::entry`]: alloc::collections::BTreeMap::entry
-    #[cfg(feature = "experimental-api-5")]
     pub fn entry<'a, 'k>(&'a mut self, key: K::SelfType<'k>) -> Result<Entry<'a, 'k, K, V>> {
-        let key_len = K::as_bytes(&key).as_ref().len();
-        if key_len > MAX_VALUE_LENGTH {
-            return Err(StorageError::ValueTooLarge(key_len));
-        }
-        if self.tree.get(&key)?.is_some() {
-            Ok(Entry::Occupied(OccupiedEntry {
-                tree: &mut self.tree,
-                key,
-            }))
-        } else {
-            Ok(Entry::Vacant(VacantEntry {
-                tree: &mut self.tree,
-                key,
-            }))
-        }
-    }
-
-    /// Gets the given key's corresponding entry in the table for in-place manipulation.
-    ///
-    /// This is analogous to [`BTreeMap::entry`], and avoids the double
-    /// lookup that a `get` followed by `insert` would require when updating a value.
-    ///
-    /// [`BTreeMap::entry`]: alloc::collections::BTreeMap::entry
-    #[cfg(not(feature = "experimental-api-5"))]
-    pub fn entry<'a>(&'a mut self, key: K::SelfType<'a>) -> Result<Entry<'a, K, V>> {
         let key_len = K::as_bytes(&key).as_ref().len();
         if key_len > MAX_VALUE_LENGTH {
             return Err(StorageError::ValueTooLarge(key_len));
@@ -532,18 +488,8 @@ impl<K: Key + 'static, V: Value + 'static> ReadableTable<K, V> for Table<'_, K, 
         self.tree.get(key.borrow())
     }
 
-    #[cfg(feature = "experimental-api-5")]
     fn range(&self, range: impl KeyRange<K>) -> Result<Range<'_, K, V>> {
         let (lower, upper) = range.key_bounds();
-        self.range_in_bounds(lower, upper)
-    }
-
-    #[cfg(not(feature = "experimental-api-5"))]
-    fn range<'a, KR>(&self, range: impl RangeBounds<KR> + 'a) -> Result<Range<'_, K, V>>
-    where
-        KR: Borrow<K::SelfType<'a>> + 'a,
-    {
-        let (lower, upper) = encode_bounds::<K, KR, _>(&range);
         self.range_in_bounds(lower, upper)
     }
 
@@ -689,48 +635,7 @@ pub trait ReadableTable<K: Key + 'static, V: Value + 'static>: ReadableTableMeta
     /// # Ok(())
     /// # }
     /// ```
-    #[cfg(feature = "experimental-api-5")]
     fn range(&self, range: impl KeyRange<K>) -> Result<Range<'_, K, V>>;
-
-    /// Returns a double-ended iterator over a range of elements in the table
-    ///
-    /// # Examples
-    ///
-    /// Usage:
-    /// ```rust
-    /// use redb::*;
-    /// # use tempfile::NamedTempFile;
-    /// const TABLE: TableDefinition<&str, u64> = TableDefinition::new("my_data");
-    ///
-    /// # fn main() -> Result<(), Error> {
-    /// # #[cfg(not(target_os = "wasi"))]
-    /// # let tmpfile = NamedTempFile::new().unwrap();
-    /// # #[cfg(target_os = "wasi")]
-    /// # let tmpfile = NamedTempFile::new_in("/tmp").unwrap();
-    /// # let filename = tmpfile.path();
-    /// let db = Database::create(filename)?;
-    /// let write_txn = db.begin_write()?;
-    /// {
-    ///     let mut table = write_txn.open_table(TABLE)?;
-    ///     table.insert("a", &0)?;
-    ///     table.insert("b", &1)?;
-    ///     table.insert("c", &2)?;
-    /// }
-    /// write_txn.commit()?;
-    ///
-    /// let read_txn = db.begin_read()?;
-    /// let table = read_txn.open_table(TABLE)?;
-    /// let mut iter = table.range("a".."c")?;
-    /// let (key, value) = iter.next().unwrap()?;
-    /// assert_eq!("a", key.value());
-    /// assert_eq!(0, value.value());
-    /// # Ok(())
-    /// # }
-    /// ```
-    #[cfg(not(feature = "experimental-api-5"))]
-    fn range<'a, KR>(&self, range: impl RangeBounds<KR> + 'a) -> Result<Range<'_, K, V>>
-    where
-        KR: Borrow<K::SelfType<'a>> + 'a;
 
     /// Returns the first key-value pair in the table, if it exists
     fn first(&self) -> Result<Option<(AccessGuard<'_, K>, AccessGuard<'_, V>)>>;
@@ -753,53 +658,7 @@ pub trait ReadableTable<K: Key + 'static, V: Value + 'static>: ReadableTableMeta
     /// This is analogous to [`BTreeMap::lower_bound`].
     ///
     /// [`BTreeMap::lower_bound`]: alloc::collections::BTreeMap::lower_bound
-    #[cfg(feature = "experimental-api-5")]
     fn lower_bound<'a>(
-        &self,
-        bound: Bound<impl Borrow<K::SelfType<'a>>>,
-    ) -> Result<Cursor<'_, K, V>>;
-
-    /// Returns a read-only [`Cursor`] pointing at the gap before the smallest
-    /// key greater than the given bound.
-    ///
-    /// Passing `Bound::Included(x)` will return a cursor pointing to the gap
-    /// before the smallest key greater than or equal to `x`.
-    ///
-    /// Passing `Bound::Excluded(x)` will return a cursor pointing to the gap
-    /// before the smallest key greater than `x`.
-    ///
-    /// Passing `Bound::Unbounded` will return a cursor pointing to the gap
-    /// before the smallest key in the table.
-    ///
-    /// This is analogous to [`BTreeMap::lower_bound`].
-    ///
-    /// [`BTreeMap::lower_bound`]: alloc::collections::BTreeMap::lower_bound
-    #[cfg(not(feature = "experimental-api-5"))]
-    #[allow(unused_variables)]
-    fn lower_bound<'a>(
-        &self,
-        bound: Bound<impl Borrow<K::SelfType<'a>>>,
-    ) -> Result<Cursor<'_, K, V>> {
-        unimplemented!("ReadableTable::lower_bound()")
-    }
-
-    /// Returns a read-only [`Cursor`] pointing at the gap after the greatest
-    /// key smaller than the given bound.
-    ///
-    /// Passing `Bound::Included(x)` will return a cursor pointing to the gap
-    /// after the greatest key smaller than or equal to `x`.
-    ///
-    /// Passing `Bound::Excluded(x)` will return a cursor pointing to the gap
-    /// after the greatest key smaller than `x`.
-    ///
-    /// Passing `Bound::Unbounded` will return a cursor pointing to the gap
-    /// after the greatest key in the table.
-    ///
-    /// This is analogous to [`BTreeMap::upper_bound`].
-    ///
-    /// [`BTreeMap::upper_bound`]: alloc::collections::BTreeMap::upper_bound
-    #[cfg(feature = "experimental-api-5")]
-    fn upper_bound<'a>(
         &self,
         bound: Bound<impl Borrow<K::SelfType<'a>>>,
     ) -> Result<Cursor<'_, K, V>>;
@@ -819,22 +678,14 @@ pub trait ReadableTable<K: Key + 'static, V: Value + 'static>: ReadableTableMeta
     /// This is analogous to [`BTreeMap::upper_bound`].
     ///
     /// [`BTreeMap::upper_bound`]: alloc::collections::BTreeMap::upper_bound
-    #[cfg(not(feature = "experimental-api-5"))]
-    #[allow(unused_variables)]
     fn upper_bound<'a>(
         &self,
         bound: Bound<impl Borrow<K::SelfType<'a>>>,
-    ) -> Result<Cursor<'_, K, V>> {
-        unimplemented!("ReadableTable::upper_bound()")
-    }
+    ) -> Result<Cursor<'_, K, V>>;
 
     /// Returns a double-ended iterator over all elements in the table
     fn iter(&self) -> Result<Range<'_, K, V>> {
-        #[cfg(feature = "experimental-api-5")]
-        let range = self.range(..);
-        #[cfg(not(feature = "experimental-api-5"))]
-        let range = self.range::<K::SelfType<'_>>(..);
-        range
+        self.range(..)
     }
 }
 
@@ -926,16 +777,6 @@ impl<K: Key + 'static, V: Value + 'static> ReadOnlyTable<K, V> {
         })
     }
 
-    /// This method is like [`ReadableTable::get()`], but the [`AccessGuard`] is reference counted
-    /// and keeps the transaction alive until it is dropped.
-    #[cfg(not(feature = "experimental-api-5"))]
-    pub fn get<'a>(
-        &self,
-        key: impl Borrow<K::SelfType<'a>>,
-    ) -> Result<Option<AccessGuard<'static, V>>> {
-        self.tree.get(key.borrow())
-    }
-
     /// This method is like [`ReadableTable::get()`], but the returned [`OwnedAccessGuard`] is
     /// reference counted and keeps the transaction alive until it is dropped.
     pub fn get_owned<'a>(
@@ -946,17 +787,6 @@ impl<K: Key + 'static, V: Value + 'static> ReadOnlyTable<K, V> {
             .tree
             .get(key.borrow())?
             .map(|x| OwnedAccessGuard::new(x, self.transaction_guard.clone())))
-    }
-
-    /// This method is like [`ReadableTable::range()`], but the iterator is reference counted and keeps the transaction
-    /// alive until it is dropped.
-    #[cfg(not(feature = "experimental-api-5"))]
-    pub fn range<'a, KR>(&self, range: impl RangeBounds<KR>) -> Result<Range<'static, K, V>>
-    where
-        KR: Borrow<K::SelfType<'a>>,
-    {
-        let (lower, upper) = encode_bounds::<K, KR, _>(&range);
-        self.range_in_bounds(lower, upper)
     }
 
     fn range_in_bounds(
@@ -972,24 +802,8 @@ impl<K: Key + 'static, V: Value + 'static> ReadOnlyTable<K, V> {
     /// This method is like [`ReadableTable::range()`], but the returned iterator is reference
     /// counted and keeps the transaction alive until it is dropped, as do the
     /// [`OwnedAccessGuard`]s it yields.
-    #[cfg(feature = "experimental-api-5")]
     pub fn range_owned(&self, range: impl KeyRange<K>) -> Result<OwnedRange<K, V>> {
         let (lower, upper) = range.key_bounds();
-        Ok(OwnedRange::new(
-            self.range_in_bounds(lower, upper)?,
-            self.transaction_guard.clone(),
-        ))
-    }
-
-    /// This method is like [`ReadableTable::range()`], but the returned iterator is reference
-    /// counted and keeps the transaction alive until it is dropped, as do the
-    /// [`OwnedAccessGuard`]s it yields.
-    #[cfg(not(feature = "experimental-api-5"))]
-    pub fn range_owned<'a, KR>(&self, range: impl RangeBounds<KR>) -> Result<OwnedRange<K, V>>
-    where
-        KR: Borrow<K::SelfType<'a>>,
-    {
-        let (lower, upper) = encode_bounds::<K, KR, _>(&range);
         Ok(OwnedRange::new(
             self.range_in_bounds(lower, upper)?,
             self.transaction_guard.clone(),
@@ -1021,18 +835,8 @@ impl<K: Key + 'static, V: Value + 'static> ReadableTable<K, V> for ReadOnlyTable
         self.tree.get(key.borrow())
     }
 
-    #[cfg(feature = "experimental-api-5")]
     fn range(&self, range: impl KeyRange<K>) -> Result<Range<'_, K, V>> {
         let (lower, upper) = range.key_bounds();
-        self.range_in_bounds(lower, upper)
-    }
-
-    #[cfg(not(feature = "experimental-api-5"))]
-    fn range<'a, KR>(&self, range: impl RangeBounds<KR> + 'a) -> Result<Range<'_, K, V>>
-    where
-        KR: Borrow<K::SelfType<'a>> + 'a,
-    {
-        let (lower, upper) = encode_bounds::<K, KR, _>(&range);
         self.range_in_bounds(lower, upper)
     }
 
@@ -1160,14 +964,6 @@ impl<
     }
 }
 
-/// The borrow of a table that a stable iterator type holds: a [`ScopedBorrow`] under the redb 5
-/// API preview, and until then the borrow that ends at the iterator's last use, as in earlier
-/// versions, since extending it rejects code that compiles today.
-#[cfg(feature = "experimental-api-5")]
-pub(crate) type CompatBorrow<'a> = ScopedBorrow<'a>;
-#[cfg(not(feature = "experimental-api-5"))]
-pub(crate) type CompatBorrow<'a> = PhantomData<&'a ()>;
-
 /// An iterator over the entries of a table in a range of keys, in key order
 ///
 /// Returned by [`ReadableTable::range`] and [`ReadableTable::iter`]. It holds the pages it reads,
@@ -1177,7 +973,7 @@ pub struct Range<'a, K: Key + 'static, V: Value + 'static> {
     inner: BtreeCursorRange<K, V>,
     _transaction_guard: Arc<TransactionGuard>,
     // Keeps the table borrowed for as long as the range is alive; see `ScopedBorrow`
-    _lifetime: CompatBorrow<'a>,
+    _lifetime: ScopedBorrow<'a>,
 }
 
 impl<K: Key + 'static, V: Value + 'static> Range<'_, K, V> {
@@ -1185,13 +981,13 @@ impl<K: Key + 'static, V: Value + 'static> Range<'_, K, V> {
         Self {
             inner,
             _transaction_guard: guard,
-            _lifetime: CompatBorrow::default(),
+            _lifetime: ScopedBorrow::default(),
         }
     }
 }
 
-/// Under the redb 5 API preview a [`Table`] cannot be mutated while a [`Range`] over it is alive,
-/// even after the range's last use, since the range still holds the table's pages:
+/// A [`Table`] cannot be mutated while a [`Range`] over it is alive, even after the range's last
+/// use, since the range still holds the table's pages:
 ///
 /// ```compile_fail,E0502
 /// use redb::{Database, ReadableTable, TableDefinition};
@@ -1213,7 +1009,7 @@ impl<K: Key + 'static, V: Value + 'static> Range<'_, K, V> {
 ///     Ok(())
 /// }
 /// ```
-#[cfg(all(doctest, feature = "experimental-api-5"))]
+#[cfg(doctest)]
 mod range_keeps_the_table_borrowed {}
 
 impl<'a, K: Key + 'static, V: Value + 'static> Iterator for Range<'a, K, V> {
@@ -1327,7 +1123,6 @@ impl<K: Key + 'static, V: Value + 'static> DoubleEndedIterator for OwnedRange<K,
 ///
 /// [`entry`]: Table::entry
 /// [`btree_map::Entry`]: alloc::collections::btree_map::Entry
-#[cfg(feature = "experimental-api-5")]
 pub enum Entry<'a, 'k, K: Key + 'static, V: Value + 'static> {
     /// An occupied entry.
     Occupied(OccupiedEntry<'a, 'k, K, V>),
@@ -1335,7 +1130,6 @@ pub enum Entry<'a, 'k, K: Key + 'static, V: Value + 'static> {
     Vacant(VacantEntry<'a, 'k, K, V>),
 }
 
-#[cfg(feature = "experimental-api-5")]
 impl<'a, 'k, K: Key + 'static, V: Value + 'static> Entry<'a, 'k, K, V> {
     /// Returns a view of this entry's key.
     pub fn key(&self) -> &K::SelfType<'k> {
@@ -1410,109 +1204,6 @@ impl<'a, 'k, K: Key + 'static, V: Value + 'static> Entry<'a, 'k, K, V> {
         }
     }
 }
-
-// The 4.x form of Entry, in which the key shares the lifetime of the table borrow
-#[cfg(not(feature = "experimental-api-5"))]
-mod entry_api4 {
-    use super::{AccessGuardMut, Borrow, Key, Result, Value};
-    use crate::{OccupiedEntry, VacantEntry};
-
-    /// A view into a single entry in a [`Table`], which may either be vacant or occupied.
-    ///
-    /// This `enum` is constructed from the [`entry`] method on [`Table`], and mirrors
-    /// [`btree_map::Entry`] as closely as the redb data model allows.
-    ///
-    /// Unlike the in-memory `BTreeMap`, redb values are stored serialized, so methods that
-    /// produce a "reference to the value" return an [`AccessGuardMut`] instead of `&mut V`.
-    ///
-    /// [`entry`]: super::Table::entry
-    /// [`Table`]: super::Table
-    /// [`btree_map::Entry`]: alloc::collections::btree_map::Entry
-    pub enum Entry<'a, K: Key + 'static, V: Value + 'static> {
-        /// An occupied entry.
-        Occupied(OccupiedEntry<'a, K, V>),
-        /// A vacant entry.
-        Vacant(VacantEntry<'a, K, V>),
-    }
-
-    impl<'a, K: Key + 'static, V: Value + 'static> Entry<'a, K, V> {
-        /// Returns a view of this entry's key.
-        pub fn key(&self) -> &K::SelfType<'a> {
-            match self {
-                Entry::Occupied(entry) => entry.key(),
-                Entry::Vacant(entry) => entry.key(),
-            }
-        }
-
-        /// Ensures a value is in the entry by inserting the provided `default` if empty,
-        /// and returns a mutable accessor to the value in the entry.
-        pub fn or_insert<'v>(
-            self,
-            default: impl Borrow<V::SelfType<'v>>,
-        ) -> Result<AccessGuardMut<'a, V>> {
-            match self {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => entry.insert(default),
-            }
-        }
-
-        /// Ensures a value is in the entry by inserting the result of `default` if empty,
-        /// and returns a mutable accessor to the value in the entry.
-        ///
-        /// Unlike [`or_insert`](Self::or_insert), the default value is only computed if the
-        /// entry is vacant.
-        pub fn or_insert_with<'v, F, B>(self, default: F) -> Result<AccessGuardMut<'a, V>>
-        where
-            F: FnOnce() -> B,
-            B: Borrow<V::SelfType<'v>>,
-        {
-            match self {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => entry.insert(default()),
-            }
-        }
-
-        /// Ensures a value is in the entry by inserting, if empty, the result of the `default`
-        /// function, which is given a view of the key.
-        pub fn or_insert_with_key<'v, F, B>(self, default: F) -> Result<AccessGuardMut<'a, V>>
-        where
-            F: FnOnce(&K::SelfType<'a>) -> B,
-            B: Borrow<V::SelfType<'v>>,
-        {
-            match self {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => {
-                    let value = default(&entry.key);
-                    entry.insert(value)
-                }
-            }
-        }
-
-        /// Provides in-place mutable access to an occupied entry before any potential inserts
-        /// into the table.
-        ///
-        /// The closure receives an [`AccessGuardMut`] and may replace the stored value via
-        /// [`AccessGuardMut::insert`]. Any errors returned by the closure are propagated.
-        pub fn and_modify<F>(self, f: F) -> Result<Self>
-        where
-            F: FnOnce(&mut AccessGuardMut<'_, V>) -> Result<()>,
-        {
-            match self {
-                Entry::Occupied(mut entry) => {
-                    {
-                        let mut guard = entry.get_mut()?;
-                        f(&mut guard)?;
-                    }
-                    Ok(Entry::Occupied(entry))
-                }
-                Entry::Vacant(entry) => Ok(Entry::Vacant(entry)),
-            }
-        }
-    }
-}
-
-#[cfg(not(feature = "experimental-api-5"))]
-pub use entry_api4::Entry;
 
 /// A view into an occupied entry in a [`Table`]. It is part of the [`Entry`] enum.
 pub struct OccupiedEntry<'a, 'k, K: Key + 'static, V: Value + 'static> {

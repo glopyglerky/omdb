@@ -1,7 +1,4 @@
-use crate::tree_store::PageNumber;
 use crate::tree_store::page_store::bitmap::{BtreeBitmap, read_u32};
-#[cfg(test)]
-use crate::tree_store::page_store::fast_hash::PageNumberHashSet;
 use crate::tree_store::page_store::page_manager::MAX_MAX_PAGE_ORDER;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -31,6 +28,9 @@ fn buddy_page(page_number: u32) -> u32 {
 // Pages are marked free at only a single order, and it must always be the largest order
 pub(crate) struct BuddyAllocator {
     free: Vec<BtreeBitmap>,
+    // Derived, never serialized. Count base pages at the outer allocation boundary,
+    // not internal splits, merges or speculative alloc_lowest candidates.
+    free_pages: u32,
     len: u32,
     max_order: u8,
 }
@@ -70,6 +70,7 @@ impl BuddyAllocator {
 
         Self {
             free,
+            free_pages: num_pages,
             len: num_pages,
             max_order,
         }
@@ -140,8 +141,18 @@ impl BuddyAllocator {
             metadata += size_of::<u32>();
         }
 
+        let free_pages = free
+            .iter()
+            .enumerate()
+            .try_fold(0u64, |sum, (order, bitmap)| {
+                sum.checked_add(u64::from(bitmap.count_unset()) << order)
+            })?;
+        if free_pages > u64::from(num_pages) {
+            return None;
+        }
         Some(Self {
             free,
+            free_pages: free_pages.try_into().ok()?,
             len: num_pages,
             max_order,
         })
@@ -159,11 +170,7 @@ impl BuddyAllocator {
     }
 
     pub(crate) fn count_free_pages(&self) -> u32 {
-        let mut pages = 0;
-        for order in 0..=self.max_order {
-            pages += self.get_order_free(order).count_unset() * 2u32.pow(order.into());
-        }
-        pages
+        self.free_pages
     }
 
     pub(crate) fn get_max_order(&self) -> u8 {
@@ -193,28 +200,6 @@ impl BuddyAllocator {
         }
 
         free_pages
-    }
-
-    #[cfg_attr(not(debug_assertions), expect(dead_code))]
-    #[cfg_attr(not(test), expect(clippy::unused_self))]
-    #[cfg_attr(not(test), expect(unused_variables))]
-    pub(crate) fn check_allocated_pages(&self, region: u32, allocated_pages: &[PageNumber]) {
-        #[cfg(test)]
-        // Check the result against the free index to be sure it matches
-        {
-            let mut free_check = PageNumberHashSet::default();
-            for i in 0..self.len() {
-                if self.find_free_order(i).is_none() {
-                    free_check.insert(PageNumber::new(region, i, 0));
-                }
-            }
-
-            let mut check_result = PageNumberHashSet::default();
-            for page in allocated_pages {
-                check_result.extend(page.to_order0());
-            }
-            assert_eq!(free_check, check_result);
-        }
     }
 
     pub(crate) fn len(&self) -> u32 {
@@ -285,6 +270,8 @@ impl BuddyAllocator {
                 pages_for_order = next_higher_order(pages_for_order);
             }
         }
+        // Growth and shrinkage only change free pages.
+        self.free_pages = new_size - self.count_allocated_pages();
         self.len = new_size;
         self.debug_check_consistency();
     }
@@ -366,14 +353,17 @@ impl BuddyAllocator {
         }
         assert_eq!(best.0, best_index_at_order);
 
+        self.free_pages -= 1 << order;
         Some(best.0)
     }
 
     pub(crate) fn alloc(&mut self, order: u8) -> Option<u32> {
-        self.alloc_inner(order)
+        let page = self.alloc_inner(order)?;
+        self.free_pages -= 1 << order;
+        Some(page)
     }
 
-    pub(crate) fn alloc_inner(&mut self, order: u8) -> Option<u32> {
+    fn alloc_inner(&mut self, order: u8) -> Option<u32> {
         if order > self.max_order {
             return None;
         }
@@ -400,11 +390,15 @@ impl BuddyAllocator {
     #[must_use]
     pub(crate) fn record_alloc(&mut self, page_number: u32, order: u8) -> bool {
         // Split parent pages as necessary, and update the free index
-        self.record_alloc_inner(page_number, order)
+        let allocated = self.record_alloc_inner(page_number, order);
+        if allocated {
+            self.free_pages -= 1 << order;
+        }
+        allocated
     }
 
     #[must_use]
-    pub(crate) fn record_alloc_inner(&mut self, page_number: u32, order: u8) -> bool {
+    fn record_alloc_inner(&mut self, page_number: u32, order: u8) -> bool {
         // Marking a page that is already allocated walks up the orders looking for a free parent to
         // split, so running off the top is how a duplicate or overlapping page number shows up
         if order > self.max_order {
@@ -443,11 +437,12 @@ impl BuddyAllocator {
         debug_assert!(self.get_order_free_mut(order).get(page_number));
 
         // Update the free index and merge free pages
+        self.free_pages += 1 << order;
         self.free_inner(page_number, order)
     }
 
     // Returns the order of the resulting free block, i.e. the order at which merging stopped.
-    pub(crate) fn free_inner(&mut self, page_number: u32, order: u8) -> u8 {
+    fn free_inner(&mut self, page_number: u32, order: u8) -> u8 {
         if order == self.max_order {
             let allocator = self.get_order_free_mut(order);
             allocator.clear(page_number);
@@ -478,6 +473,41 @@ impl BuddyAllocator {
 #[cfg(test)]
 mod test {
     use crate::tree_store::page_store::buddy_allocator::BuddyAllocator;
+
+    #[test]
+    fn incremental_counts_match_the_bitmaps() {
+        // Exercise every occupancy pattern of a small allocator, including failed
+        // allocations, split/merge, tail resizing and reloading serialized state.
+        for occupied in 0..256u32 {
+            let mut allocator = BuddyAllocator::new(8, 32);
+            for page in 0..8 {
+                if occupied & (1 << page) != 0 {
+                    assert!(allocator.record_alloc(page, 0));
+                    assert!(!allocator.record_alloc(page, 0));
+                }
+            }
+            for size in [9, 17, 32, 8] {
+                allocator.resize(size);
+                for order in 0..=5 {
+                    for lowest in [false, true] {
+                        let page = if lowest {
+                            allocator.alloc_lowest(order)
+                        } else {
+                            allocator.alloc(order)
+                        };
+                        let expected = occupied.count_ones() + page.map_or(0, |_| 1 << order);
+                        assert_eq!(allocator.count_allocated_pages(), expected);
+                        let loaded = BuddyAllocator::from_bytes(&allocator.to_vec()).unwrap();
+                        assert_eq!(loaded.count_allocated_pages(), expected);
+                        if let Some(page) = page {
+                            allocator.free(page, order);
+                        }
+                        assert_eq!(allocator.count_free_pages(), size - occupied.count_ones());
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn record_alloc_buddy() {

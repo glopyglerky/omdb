@@ -47,6 +47,23 @@ Stable and maintained.
 The file format is stable, and a reasonable effort will be made to provide an upgrade path if there
 are any future changes to it.
 
+### Upgrades and recovery
+
+Current versions require file format v3. To migrate a v2 database, stop its writer,
+retain a closed-file backup and the older executable, then use redb 2.6's
+`Database::upgrade()` on a copy. Verify the upgraded copy and its data before
+replacing the original. After interrupted maintenance, a checked read-only open
+can refuse the file because repair is required; use a checked writable open to
+recover it before serving reads.
+
+Forward compatibility does not guarantee in-place downgrade. In particular,
+redb 2.6 can panic on newer allocator metadata in a modified v3 file. Restore the
+pre-upgrade backup for rollback, or export the current records into a separate
+database created by the older version to retain subsequent changes. Validate
+the exported types, records and integrity with that version before switching.
+The maintenance recovery tests exercise this path with primitive table types;
+they do not establish downgrade compatibility for every value encoding.
+
 ## Features
 * Zero-copy, thread-safe, `BTreeMap` based API
 * Fully ACID-compliant transactions
@@ -57,7 +74,7 @@ are any future changes to it.
 
 ## `no_std`
 
-Turning off the `std` feature, with `experimental-api-5` on, builds redb without the standard
+Turning off the `std` feature builds redb without the standard
 library. It needs `alloc`, `panic = "abort"`, and a target with atomic compare-and-swap -- Cortex-M3
 and above, but not Cortex-M0. Embedded targets abort on panic by default. Tests always unwind, so
 tests run on the host need the `std` feature, which a dev-dependency on redb can enable. There is no
@@ -70,33 +87,42 @@ For tables created with the removed `chrono_v0_4` feature, see the [migration gu
 
 ## Development
 
-[`just`](https://github.com/casey/just) and rootless
-[`podman`](https://podman.io/) are required.
-Toolchain setup, dependency vendoring, and `cargo-deny` checks may use network access without
-compiling project dependencies. Other development recipes continue to run on
-the host. Cargo build artifacts are cached in the `redb-sandbox-target` Podman
-volume; remove that volume to force a clean sandbox build.
+For sandboxed builds, use Linux with rootless [Youki](https://github.com/youki-dev/youki),
+delegated memory and PID controllers, Python 3.10+, [just](https://github.com/casey/just),
+cargo-deny, C/C++ build tools, libclang, and the Rust version in `rust-toolchain`
+with Clippy and rustfmt. Run `just test` for the standard checks.
+
+Dependency resolution, vendoring and advisory checks may access the network.
+Compilation and tests run offline with read-only sources, no host home directory,
+an 8 GiB memory limit and a 2,048-task limit. Each invocation shares a private
+target directory across its steps and removes it on exit. Set `TMPDIR` to an
+eligible local volume with room for build outputs. `just bench_containerized`
+builds first and runs the selected executable in a fresh 4 GiB sandbox.
+Use `just test_sandbox` to check both resource limits, isolation and target permissions.
 
 ## Benchmarks
 redb has similar performance to other top embedded key-value stores such as lmdb and rocksdb
 
-|                           | redb      | lmdb       | rocksdb        | fjall       | sqlite     |
-|---------------------------|-----------|------------|----------------|-------------|------------|
-| bulk load                 | 17063ms   | **9232ms** | 13969ms        | 18619ms     | 15341ms    |
-| individual writes         | **920ms** | 1598ms     | 2432ms         | 3488ms      | 7040ms     |
-| batch writes              | 1595ms    | 942ms      | 451ms          | **353ms**   | 2625ms     |
-| len()                     | **0ms**   | **0ms**    | 749ms          | 1181ms      | 30ms       |
-| random reads              | 1138ms    | **637ms**  | 2911ms         | 2177ms      | 4283ms     |
-| random reads              | 934ms     | **631ms**  | 2884ms         | 2357ms      | 4281ms     |
-| random range reads        | 1174ms    | **565ms**  | 2734ms         | 2564ms      | 8431ms     |
-| random range reads        | 1173ms    | **565ms**  | 2742ms         | 2690ms      | 8449ms     |
-| random reads (4 threads)  | 1390ms    | **840ms**  | 3995ms         | 2606ms      | 7000ms     |
-| random reads (8 threads)  | 757ms     | **427ms**  | 2147ms         | 1352ms      | 8123ms     |
-| random reads (16 threads) | 652ms     | **216ms**  | 1478ms         | 963ms       | 23022ms    |
-| random reads (32 threads) | 410ms     | **125ms**  | 1100ms         | 576ms       | 26536ms    |
-| removals                  | 23297ms   | 10435ms    | 6900ms         | **6004ms**  | 10323ms    |
-| uncompacted size          | 4.00 GiB  | 2.61 GiB   | **893.18 MiB** | 1000.95 MiB | 1.09 GiB   |
-| compacted size            | 1.69 GiB  | 1.26 GiB   | **454.71 MiB** | 1000.95 MiB | 556.85 MiB |
+|                                   | redb       | lmdb       | rocksdb        | fjall    | sqlite     |
+|-----------------------------------|------------|------------|----------------|----------|------------|
+| bulk load (key/s)                 | **608K**   | 593K       | 365K           | 390K     | 386K       |
+| individual writes (txn/s)         | **1.11K**  | 620        | 408            | 414      | 142        |
+| small batch writes (key/s)        | 79.2K      | 70.7K      | 205K           | **254K** | 37.6K      |
+| sorted inserts (key/s)            | 4.38M      | **7.74M**  | 518K           | 570K     | 868K       |
+| nosync writes (txn/s)             | 88.9K      | 125K       | 382K           | **595K** | 58.3K      |
+| len()                             | **0ms**    | **0ms**    | 701ms          | 972ms    | 25ms       |
+| random reads (key/s)              | 1.18M      | **1.59M**  | 423K           | 360K     | 370K       |
+| random range reads (scan/s)       | 522K       | **933K**   | 155K           | 190K     | 85.5K      |
+| random reads (4 threads) (key/s)  | 4.41M      | **6.01M**  | 1.46M          | 1.44M    | 1.77M      |
+| random reads (8 threads) (key/s)  | 8.28M      | **12.3M**  | 2.53M          | 2.81M    | 3.38M      |
+| random reads (16 threads) (key/s) | 13.7M      | **23.9M**  | 2.12M          | 4.52M    | 2.72M      |
+| random reads (32 threads) (key/s) | 20.3M      | **33.6M**  | 2.07M          | 6.55M    | 2.26M      |
+| removals (key/s)                  | 434K       | 361K       | 367K           | **513K** | 282K       |
+| retain (key/s)                    | 2.22M      | **2.29M**  | 549K           | 271K     | 189K       |
+| extract_if (key/s)                | 1.92M      | **3.50M**  | 544K           | 327K     | 105K       |
+| pop (key/s)                       | 1.73M      | **6.36M**  | 1.94K          | 2.63K    | 110K       |
+| uncompacted size                  | 4.00 GiB   | 3.35 GiB   | **558.01 MiB** | 1.85 GiB | 1.10 GiB   |
+| compacted size                    | 650.89 MiB | 741.61 MiB | **459.28 MiB** | 1.85 GiB | 562.30 MiB |
 
 Source code for benchmark [here](./crates/redb-bench-compare/benches/lmdb_benchmark.rs). Results collected on a Ryzen 9950X3D with Samsung 9100 PRO NVMe.
 

@@ -12,7 +12,7 @@ use core::panic;
 #[non_exhaustive]
 pub enum BackendError {
     /// The underlying storage operation failed. Not available without std.
-    #[cfg(not(redb_no_std))]
+    #[cfg(feature = "std")]
     Io(std::io::Error),
     /// The backend failed with an error that is not an I/O error.
     Other(Box<dyn core::error::Error + Send + Sync>),
@@ -23,14 +23,14 @@ pub enum BackendError {
 impl BackendError {
     // With std, an io::Error of the matching kind. Without it the kind is dropped
     pub(crate) fn invalid_input(message: &'static str) -> Self {
-        #[cfg(not(redb_no_std))]
+        #[cfg(feature = "std")]
         {
             Self::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 message,
             ))
         }
-        #[cfg(redb_no_std)]
+        #[cfg(not(feature = "std"))]
         {
             Self::Other(message.into())
         }
@@ -38,7 +38,7 @@ impl BackendError {
 
     // An I/O error wrapped in Other is unwrapped, so that it is matched as one
     fn normalize(self) -> Self {
-        #[cfg(not(redb_no_std))]
+        #[cfg(feature = "std")]
         if let Self::Other(err) = self {
             return match err.downcast::<std::io::Error>() {
                 Ok(err) => Self::Io(*err),
@@ -50,7 +50,7 @@ impl BackendError {
 
     // A lock method's error, with an unsupported operation reported as Self::Unsupported, as the
     // StorageBackend docs specify
-    #[cfg(not(redb_no_std))]
+    #[cfg(feature = "std")]
     pub(crate) fn from_lock_io(err: std::io::Error) -> Self {
         if err.kind() == std::io::ErrorKind::Unsupported {
             return Self::Unsupported;
@@ -59,23 +59,15 @@ impl BackendError {
     }
 }
 
-#[cfg(not(feature = "experimental-api-5"))]
-impl From<std::io::Error> for BackendError {
-    /// Preserves unsupported-operation errors as [`Self::Unsupported`].
-    fn from(err: std::io::Error) -> Self {
-        Self::from_lock_io(err)
-    }
-}
-
 // Lossless, since the I/O methods report an io::Error through it too
-#[cfg(all(feature = "experimental-api-5", not(redb_no_std)))]
+#[cfg(feature = "std")]
 impl From<std::io::Error> for BackendError {
     fn from(err: std::io::Error) -> Self {
         Self::Io(err)
     }
 }
 
-#[cfg(not(redb_no_std))]
+#[cfg(feature = "std")]
 impl From<BackendError> for std::io::Error {
     fn from(err: BackendError) -> Self {
         match err.normalize() {
@@ -98,7 +90,7 @@ impl From<BackendError> for Error {
 impl Display for BackendError {
     fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
         match self {
-            #[cfg(not(redb_no_std))]
+            #[cfg(feature = "std")]
             Self::Io(err) => write!(f, "I/O error: {err}"),
             Self::Other(err) => write!(f, "Storage backend error: {err}"),
             Self::Unsupported => f.write_str("The storage backend does not support this operation"),
@@ -109,7 +101,7 @@ impl Display for BackendError {
 impl core::error::Error for BackendError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
-            #[cfg(not(redb_no_std))]
+            #[cfg(feature = "std")]
             Self::Io(err) => Some(err),
             Self::Other(err) => Some(&**err),
             Self::Unsupported => None,
@@ -126,7 +118,7 @@ pub enum StorageError {
     /// The value being inserted exceeds the maximum of 3GiB
     ValueTooLarge(usize),
     /// An I/O error from the storage backend. Not available without std.
-    #[cfg(not(redb_no_std))]
+    #[cfg(feature = "std")]
     Io(std::io::Error),
     /// The storage backend failed with an error that is not an I/O error.
     Backend(Box<dyn core::error::Error + Send + Sync>),
@@ -154,14 +146,14 @@ impl StorageError {
     // open() and create() have reported it since 2.4. Without std, Corrupted, so that it is not
     // mistaken for a failure of the backend
     pub(crate) fn not_a_database(message: &'static str) -> Self {
-        #[cfg(not(redb_no_std))]
+        #[cfg(feature = "std")]
         {
             Self::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 message,
             ))
         }
-        #[cfg(redb_no_std)]
+        #[cfg(not(feature = "std"))]
         {
             Self::Corrupted(message.to_string())
         }
@@ -171,18 +163,10 @@ impl StorageError {
     // wrapped it, since the callers fall back to a whole-storage lock only on Unsupported
     pub(crate) fn from_lock_error(err: BackendError) -> Self {
         match Self::from(err) {
-            #[cfg(not(redb_no_std))]
+            #[cfg(feature = "std")]
             Self::Io(err) if err.kind() == std::io::ErrorKind::Unsupported => Self::Unsupported,
             err => err,
         }
-    }
-}
-
-#[cfg(not(feature = "experimental-api-5"))]
-impl<T> From<PoisonError<T>> for StorageError {
-    #[track_caller]
-    fn from(_: PoisonError<T>) -> StorageError {
-        StorageError::LockPoisoned(panic::Location::caller())
     }
 }
 
@@ -201,7 +185,7 @@ impl<G> LockResultExt<G> for Result<G, PoisonError<G>> {
     }
 }
 
-#[cfg(not(redb_no_std))]
+#[cfg(feature = "std")]
 impl From<std::io::Error> for StorageError {
     fn from(err: std::io::Error) -> StorageError {
         StorageError::Io(err)
@@ -211,7 +195,7 @@ impl From<std::io::Error> for StorageError {
 impl From<BackendError> for StorageError {
     fn from(err: BackendError) -> Self {
         match err.normalize() {
-            #[cfg(not(redb_no_std))]
+            #[cfg(feature = "std")]
             BackendError::Io(err) => Self::Io(err),
             BackendError::Other(err) => Self::Backend(err),
             BackendError::Unsupported => Self::Unsupported,
@@ -224,7 +208,7 @@ impl From<StorageError> for Error {
         match err {
             StorageError::Corrupted(msg) => Error::Corrupted(msg),
             StorageError::ValueTooLarge(x) => Error::ValueTooLarge(x),
-            #[cfg(not(redb_no_std))]
+            #[cfg(feature = "std")]
             StorageError::Io(x) => Error::Io(x),
             StorageError::Backend(x) => Error::Backend(x),
             StorageError::Unsupported => Error::Unsupported,
@@ -248,7 +232,7 @@ impl Display for StorageError {
                     MAX_VALUE_LENGTH / 1024 / 1024 / 1024
                 )
             }
-            #[cfg(not(redb_no_std))]
+            #[cfg(feature = "std")]
             StorageError::Io(err) => {
                 write!(f, "I/O error: {err}")
             }
@@ -278,28 +262,13 @@ impl core::error::Error for StorageError {}
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum TableError {
-    /// Table types didn't match.
-    #[cfg(not(feature = "experimental-api-5"))]
-    TableTypeMismatch {
-        table: String,
-        key: TypeName,
-        value: TypeName,
-    },
     /// The table's types are not the ones it was opened with
-    #[cfg(feature = "experimental-api-5")]
     TableTypeMismatch(Box<TableTypeMismatch>),
     /// The table is a multimap table
     TableIsMultimap(String),
     /// The table is not a multimap table
     TableIsNotMultimap(String),
-    #[cfg(not(feature = "experimental-api-5"))]
-    TypeDefinitionChanged {
-        name: TypeName,
-        alignment: usize,
-        width: Option<usize>,
-    },
     /// A type's fixed width or alignment differs from the one it is stored with
-    #[cfg(feature = "experimental-api-5")]
     TypeDefinitionChanged(Box<TypeDefinitionInfo>),
     /// Table name does not match any table in database
     TableDoesNotExist(String),
@@ -332,23 +301,7 @@ impl TableError {
 impl From<TableError> for Error {
     fn from(err: TableError) -> Error {
         match err {
-            #[cfg(not(feature = "experimental-api-5"))]
-            TableError::TypeDefinitionChanged {
-                name,
-                alignment,
-                width,
-            } => Error::TypeDefinitionChanged {
-                name,
-                alignment,
-                width,
-            },
-            #[cfg(feature = "experimental-api-5")]
             TableError::TypeDefinitionChanged(changed) => Error::TypeDefinitionChanged(changed),
-            #[cfg(not(feature = "experimental-api-5"))]
-            TableError::TableTypeMismatch { table, key, value } => {
-                Error::TableTypeMismatch { table, key, value }
-            }
-            #[cfg(feature = "experimental-api-5")]
             TableError::TableTypeMismatch(mismatch) => Error::TableTypeMismatch(mismatch),
             TableError::TableIsMultimap(table) => Error::TableIsMultimap(table),
             TableError::TableIsNotMultimap(table) => Error::TableIsNotMultimap(table),
@@ -368,52 +321,23 @@ impl TableError {
         requested_key: TypeName,
         requested_value: TypeName,
     ) -> Self {
-        #[cfg(feature = "experimental-api-5")]
-        {
-            Self::TableTypeMismatch(Box::new(TableTypeMismatch {
-                table: table.to_string(),
-                stored_key,
-                stored_value,
-                requested_key,
-                requested_value,
-            }))
-        }
-        #[cfg(not(feature = "experimental-api-5"))]
-        {
-            let _ = (requested_key, requested_value);
-            Self::TableTypeMismatch {
-                table: table.to_string(),
-                key: stored_key,
-                value: stored_value,
-            }
-        }
+        Self::TableTypeMismatch(Box::new(TableTypeMismatch {
+            table: table.to_string(),
+            stored_key,
+            stored_value,
+            requested_key,
+            requested_value,
+        }))
     }
 
-    pub(crate) fn type_definition_changed(
-        name: TypeName,
-        alignment: usize,
-        width: Option<usize>,
-    ) -> Self {
-        #[cfg(feature = "experimental-api-5")]
-        {
-            // Always 1, since redb supports no other alignment, so it is not reported
-            let _ = alignment;
-            Self::TypeDefinitionChanged(Box::new(TypeDefinitionInfo { name, width }))
-        }
-        #[cfg(not(feature = "experimental-api-5"))]
-        {
-            Self::TypeDefinitionChanged {
-                name,
-                alignment,
-                width,
-            }
-        }
+    // The alignment is not reported, since redb supports no alignment but 1
+    pub(crate) fn type_definition_changed(name: TypeName, width: Option<usize>) -> Self {
+        Self::TypeDefinitionChanged(Box::new(TypeDefinitionInfo { name, width }))
     }
 }
 
 /// A table opened with key or value types other than the ones it is stored with. See
 /// [`TableError::TableTypeMismatch`].
-#[cfg(feature = "experimental-api-5")]
 #[derive(Debug)]
 pub struct TableTypeMismatch {
     table: String,
@@ -423,7 +347,6 @@ pub struct TableTypeMismatch {
     requested_value: TypeName,
 }
 
-#[cfg(feature = "experimental-api-5")]
 impl TableTypeMismatch {
     /// The name of the table
     pub fn table(&self) -> &str {
@@ -451,29 +374,30 @@ impl TableTypeMismatch {
     }
 }
 
-#[cfg(feature = "experimental-api-5")]
+// Names neither Table nor MultimapTable, since the mismatch may be either
 impl Display for TableTypeMismatch {
     fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
-        fmt_type_mismatch(
+        write!(
             f,
-            &self.table,
-            &self.stored_key,
-            &self.stored_value,
-            Some((&self.requested_key, &self.requested_value)),
+            "{} has key type {} and value type {}, but was opened with key type {} and value \
+             type {}",
+            self.table,
+            self.stored_key.name(),
+            self.stored_value.name(),
+            self.requested_key.name(),
+            self.requested_value.name()
         )
     }
 }
 
 /// A key or value type whose fixed width differs from the one it is stored with. See
 /// [`TableError::TypeDefinitionChanged`].
-#[cfg(feature = "experimental-api-5")]
 #[derive(Debug)]
 pub struct TypeDefinitionInfo {
     name: TypeName,
     width: Option<usize>,
 }
 
-#[cfg(feature = "experimental-api-5")]
 impl TypeDefinitionInfo {
     /// The type whose definition changed
     pub fn name(&self) -> &TypeName {
@@ -486,53 +410,15 @@ impl TypeDefinitionInfo {
     }
 }
 
-#[cfg(feature = "experimental-api-5")]
 impl Display for TypeDefinitionInfo {
     fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
-        fmt_type_definition_changed(f, &self.name, self.width, None)
-    }
-}
-
-fn fmt_type_definition_changed(
-    f: &mut Formatter<'_>,
-    name: &TypeName,
-    width: Option<usize>,
-    alignment: Option<usize>,
-) -> core::fmt::Result {
-    write!(
-        f,
-        "Current definition of {} does not match stored definition (width={width:?}",
-        name.name(),
-    )?;
-    if let Some(alignment) = alignment {
-        write!(f, ", alignment={alignment}")?;
-    }
-    f.write_str(")")
-}
-
-// Names neither Table nor MultimapTable, since the mismatch may be either
-fn fmt_type_mismatch(
-    f: &mut Formatter<'_>,
-    table: &str,
-    key: &TypeName,
-    value: &TypeName,
-    requested: Option<(&TypeName, &TypeName)>,
-) -> core::fmt::Result {
-    write!(
-        f,
-        "{table} has key type {} and value type {}",
-        key.name(),
-        value.name()
-    )?;
-    if let Some((requested_key, requested_value)) = requested {
         write!(
             f,
-            ", but was opened with key type {} and value type {}",
-            requested_key.name(),
-            requested_value.name()
-        )?;
+            "Current definition of {} does not match stored definition (width={:?})",
+            self.name.name(),
+            self.width
+        )
     }
-    Ok(())
 }
 
 impl From<StorageError> for TableError {
@@ -544,19 +430,7 @@ impl From<StorageError> for TableError {
 impl Display for TableError {
     fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
         match self {
-            #[cfg(not(feature = "experimental-api-5"))]
-            TableError::TypeDefinitionChanged {
-                name,
-                alignment,
-                width,
-            } => fmt_type_definition_changed(f, name, *width, Some(*alignment)),
-            #[cfg(feature = "experimental-api-5")]
             TableError::TypeDefinitionChanged(changed) => changed.fmt(f),
-            #[cfg(not(feature = "experimental-api-5"))]
-            TableError::TableTypeMismatch { table, key, value } => {
-                fmt_type_mismatch(f, table, key, value, None)
-            }
-            #[cfg(feature = "experimental-api-5")]
             TableError::TableTypeMismatch(mismatch) => mismatch.fmt(f),
             TableError::TableIsMultimap(table) => {
                 write!(f, "{table} is a multimap table")
@@ -612,7 +486,7 @@ impl From<DatabaseError> for Error {
     }
 }
 
-#[cfg(not(redb_no_std))]
+#[cfg(feature = "std")]
 impl From<std::io::Error> for DatabaseError {
     fn from(err: std::io::Error) -> DatabaseError {
         DatabaseError::Storage(StorageError::Io(err))
@@ -845,8 +719,8 @@ pub enum TransactionError {
     Storage(StorageError),
     /// The transaction is still referenced by a table or other object
     ReadTransactionStillInUse(Box<ReadTransaction>),
-    /// Another write transaction is in progress, which [`crate::Database::try_begin_write`]
-    /// does not wait for
+    /// Another write transaction is in progress, or the lock on the file's header is briefly
+    /// held, neither of which [`crate::Database::try_begin_write`] waits for
     WouldBlock,
 }
 
@@ -885,7 +759,10 @@ impl Display for TransactionError {
                 write!(f, "Transaction still in use")
             }
             TransactionError::WouldBlock => {
-                write!(f, "Another write transaction is in progress")
+                write!(
+                    f,
+                    "Another write transaction is in progress, or the lock on the database header is held"
+                )
             }
         }
     }
@@ -1027,28 +904,13 @@ pub enum Error {
     ValueTooLarge(usize),
     /// The key does not sort strictly between the entries adjacent to the cursor
     UnorderedKey,
-    /// Table types didn't match.
-    #[cfg(not(feature = "experimental-api-5"))]
-    TableTypeMismatch {
-        table: String,
-        key: TypeName,
-        value: TypeName,
-    },
     /// The table's types are not the ones it was opened with
-    #[cfg(feature = "experimental-api-5")]
     TableTypeMismatch(Box<TableTypeMismatch>),
     /// The table is a multimap table
     TableIsMultimap(String),
     /// The table is not a multimap table
     TableIsNotMultimap(String),
-    #[cfg(not(feature = "experimental-api-5"))]
-    TypeDefinitionChanged {
-        name: TypeName,
-        alignment: usize,
-        width: Option<usize>,
-    },
     /// A type's fixed width or alignment differs from the one it is stored with
-    #[cfg(feature = "experimental-api-5")]
     TypeDefinitionChanged(Box<TypeDefinitionInfo>),
     /// Table name does not match any table in database
     TableDoesNotExist(String),
@@ -1058,7 +920,7 @@ pub enum Error {
     // mutable references to the same dirty pages, or multiple mutable references via insert_reserve()
     TableAlreadyOpen(String, &'static panic::Location<'static>),
     /// An I/O error from the storage backend. Not available without std.
-    #[cfg(not(redb_no_std))]
+    #[cfg(feature = "std")]
     Io(std::io::Error),
     /// The storage backend failed with an error that is not an I/O error.
     Backend(Box<dyn core::error::Error + Send + Sync>),
@@ -1070,20 +932,12 @@ pub enum Error {
     LockPoisoned(&'static panic::Location<'static>),
     /// The transaction is still referenced by a table or other object
     ReadTransactionStillInUse(Box<ReadTransaction>),
-    /// Another write transaction is in progress, which [`crate::Database::try_begin_write`]
-    /// does not wait for
+    /// Another write transaction is in progress, or the lock on the file's header is briefly
+    /// held, neither of which [`crate::Database::try_begin_write`] waits for
     WouldBlock,
 }
 
-#[cfg(not(feature = "experimental-api-5"))]
-impl<T> From<PoisonError<T>> for Error {
-    #[track_caller]
-    fn from(_: PoisonError<T>) -> Error {
-        Error::LockPoisoned(panic::Location::caller())
-    }
-}
-
-#[cfg(not(redb_no_std))]
+#[cfg(feature = "std")]
 impl From<std::io::Error> for Error {
     fn from(err: std::io::Error) -> Error {
         Error::Io(err)
@@ -1128,19 +982,7 @@ impl Display for Error {
                     "The key does not sort strictly between the entries adjacent to the cursor"
                 )
             }
-            #[cfg(not(feature = "experimental-api-5"))]
-            Error::TypeDefinitionChanged {
-                name,
-                alignment,
-                width,
-            } => fmt_type_definition_changed(f, name, *width, Some(*alignment)),
-            #[cfg(feature = "experimental-api-5")]
             Error::TypeDefinitionChanged(changed) => changed.fmt(f),
-            #[cfg(not(feature = "experimental-api-5"))]
-            Error::TableTypeMismatch { table, key, value } => {
-                fmt_type_mismatch(f, table, key, value, None)
-            }
-            #[cfg(feature = "experimental-api-5")]
             Error::TableTypeMismatch(mismatch) => mismatch.fmt(f),
             Error::TableIsMultimap(table) => {
                 write!(f, "{table} is a multimap table")
@@ -1157,7 +999,7 @@ impl Display for Error {
             Error::TableAlreadyOpen(name, location) => {
                 write!(f, "Table '{name}' already opened at: {location}")
             }
-            #[cfg(not(redb_no_std))]
+            #[cfg(feature = "std")]
             Error::Io(err) => {
                 write!(f, "I/O error: {err}")
             }
@@ -1231,7 +1073,10 @@ impl Display for Error {
                 write!(f, "Transaction still in use")
             }
             Error::WouldBlock => {
-                write!(f, "Another write transaction is in progress")
+                write!(
+                    f,
+                    "Another write transaction is in progress, or the lock on the database header is held"
+                )
             }
         }
     }
@@ -1268,7 +1113,7 @@ mod test {
     }
 
     // A poisoned lock is reported at the line that took it, not inside this module
-    #[cfg(all(not(redb_no_std), panic = "unwind"))]
+    #[cfg(all(feature = "std", panic = "unwind"))]
     #[test]
     fn lock_poisoned_reports_the_lock_site() {
         use super::LockResultExt;
@@ -1288,7 +1133,7 @@ mod test {
     }
 
     // However the backend wrapped it, an io::Error is reported as one
-    #[cfg(not(redb_no_std))]
+    #[cfg(feature = "std")]
     #[test]
     fn other_holding_an_io_error_is_an_io_error() {
         use std::io::ErrorKind;

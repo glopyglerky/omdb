@@ -2,20 +2,16 @@
 name = "redb"
 description = "Rust Embedded DataBase"
 readme = "README.md"
-version = "4.5.0"
+version = "5.0.1"
 # Development and CI files. maturin builds the redb-python sdist from this same file list, so
 # they are left out of both packages
 exclude = [
     "fuzz/",
     ".cargo/",
-    ".containerignore",
-    ".dockerignore",
     ".editorconfig",
     ".github/",
     "AGENTS.md",
     "CLAUDE.md",
-    "Containerfile.sandbox",
-    "Dockerfile.bench",
     "clippy.toml",
     "deny.toml",
     "justfile",
@@ -65,21 +61,13 @@ redb-derive = { path = "./crates/redb-derive" }
 
 [features]
 default = ["std"]
-# Enables linking against the Rust standard library. Turning it off requires "experimental-api-5",
-# and builds redb as a no_std crate; alloc is still required. Without "experimental-api-5" it is a
-# no-op, so that dependents who already set default-features = false keep the std build
+# Enables linking against the Rust standard library. Turning it off builds redb as a no_std crate;
+# alloc is still required
 std = []
 # Enables log messages
 logging = ["dep:log"]
 # Enable cache hit metrics
 cache_metrics = []
-# Unstable additions and changes to the public API, planned for redb 5. May change incompatibly, or
-# be removed, in any release
-experimental-api-5 = []
-# Unstable niches for built-in types, planned for redb 5, and `Legacy<T>`, which opens the tables
-# of `Option<T>` written before `T` declared one. Requires "experimental-api-5". May change
-# incompatibly, or be removed, in any release
-experimental-niches = ["experimental-api-5"]
 
 [profile.bench]
 debug = true

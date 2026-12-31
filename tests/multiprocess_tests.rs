@@ -1,44 +1,26 @@
 #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
 use redb::backends::FileBackend;
 use redb::backends::InMemoryBackend;
-use redb::{ConcurrencyMode, Database, DatabaseError, StorageError};
+use redb::{CompactionMode, ConcurrencyMode, Database, DatabaseError, StorageError};
 
 /// The modes in which processes share a file
 fn shared_modes() -> &'static [ConcurrencyMode] {
     &[ConcurrencyMode::SingleWriter, ConcurrencyMode::MultiWriter]
 }
 
-#[cfg(all(
-    any(target_os = "linux", target_vendor = "apple", windows),
-    feature = "experimental-api-5"
-))]
+#[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
 fn file_backend(file: std::fs::File) -> FileBackend {
     FileBackend::new(file)
-}
-
-#[cfg(all(
-    any(target_os = "linux", target_vendor = "apple", windows),
-    not(feature = "experimental-api-5")
-))]
-fn file_backend(file: std::fs::File) -> FileBackend {
-    FileBackend::new(file).unwrap()
 }
 
 #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
 mod shared_reader {
     use super::*;
-    #[cfg(feature = "experimental-api-5")]
     use redb::ReadableTable;
-    use redb::{ReadableDatabase, TableDefinition};
+    use redb::{BackendError, ReadableDatabase, TableDefinition};
     use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-
-    // The error type of StorageBackend's I/O methods
-    #[cfg(feature = "experimental-api-5")]
-    type BackendIoError = redb::BackendError;
-    #[cfg(not(feature = "experimental-api-5"))]
-    type BackendIoError = std::io::Error;
 
     const TABLE: TableDefinition<u64, u64> = TableDefinition::new("x");
 
@@ -119,10 +101,98 @@ mod shared_reader {
             file.write_all(&[0u8; 8]).unwrap();
             drop(file);
 
-            let reader = shared(mode).open_read_only(tmpfile.path()).unwrap();
-            assert_eq!(value(&reader), 7, "{mode:?}");
+            // Nor do they bound the walk of an integrity check
+            for check in [false, true] {
+                let reader = shared(mode)
+                    .set_check_integrity_on_open(check)
+                    .open_read_only(tmpfile.path())
+                    .unwrap();
+                assert_eq!(value(&reader), 7, "{mode:?}");
+            }
             // Its close would rewrite the header, which is not what this tests
             std::mem::forget(writer);
+        }
+    }
+
+    /// A reader that checks integrity verifies the commit it opens on, under the writer that may
+    /// go on to replace it, and follows that writer like any other reader
+    #[test]
+    fn a_shared_reader_checks_integrity_beside_a_writer() {
+        for &mode in shared_modes() {
+            let tmpfile = tempfile::NamedTempFile::new().unwrap();
+            let writer = create(tmpfile.path(), mode);
+            // Enough entries that the table's tree has branch pages
+            let write = writer.begin_write().unwrap();
+            {
+                let mut table = write.open_table(TABLE).unwrap();
+                for key in 1..5_000 {
+                    table.insert(key, key).unwrap();
+                }
+            }
+            write.commit().unwrap();
+
+            let reader = shared(mode)
+                .set_check_integrity_on_open(true)
+                .open_read_only(tmpfile.path())
+                .unwrap();
+            assert_eq!(value(&reader), 0, "{mode:?}");
+
+            let write = writer.begin_write().unwrap();
+            {
+                let mut table = write.open_table(TABLE).unwrap();
+                table.insert(0, 1).unwrap();
+            }
+            write.commit().unwrap();
+            assert_eq!(value(&reader), 1, "{mode:?}");
+        }
+    }
+
+    /// The check covers the tables a reader reads, wherever in them the damage is
+    #[test]
+    fn a_shared_reader_that_checks_integrity_rejects_a_damaged_table() {
+        const PAGE_SIZE: usize = 4096;
+
+        for &mode in shared_modes() {
+            let tmpfile = tempfile::NamedTempFile::new().unwrap();
+            let writer = create(tmpfile.path(), mode);
+            let write = writer.begin_write().unwrap();
+            {
+                let mut table = write.open_table(TABLE).unwrap();
+                for key in 1..5_000 {
+                    table.insert(key, key).unwrap();
+                }
+            }
+            write.commit().unwrap();
+            drop(writer);
+            let pristine = std::fs::read(tmpfile.path()).unwrap();
+
+            let mut opened = 0;
+            let mut corrupted = 0;
+            for page in 1..pristine.len() / PAGE_SIZE {
+                let mut data = pristine.clone();
+                data[page * PAGE_SIZE + PAGE_SIZE / 2] ^= 0x10;
+                std::fs::write(tmpfile.path(), &data).unwrap();
+                match shared(mode)
+                    .set_check_integrity_on_open(true)
+                    .open_read_only(tmpfile.path())
+                {
+                    Ok(reader) => {
+                        let read = reader.begin_read().unwrap();
+                        let table = read.open_table(TABLE).unwrap();
+                        for (expected, entry) in table.iter().unwrap().enumerate() {
+                            let (key, value) = entry.unwrap();
+                            assert_eq!(key.value(), expected as u64);
+                            assert_eq!(value.value(), expected as u64);
+                        }
+                        opened += 1;
+                    }
+                    Err(DatabaseError::Storage(StorageError::Corrupted(_))) => corrupted += 1,
+                    Err(err) => panic!("{mode:?}: page {page}: {err:?}"),
+                }
+            }
+            // Pages outside the tables tolerate a flip, pages of the tables do not
+            assert!(opened > 0, "{mode:?}");
+            assert!(corrupted > 0, "{mode:?}");
         }
     }
 
@@ -134,30 +204,54 @@ mod shared_reader {
     }
 
     impl redb::StorageBackend for CrashBackend {
-        fn len(&self) -> Result<u64, BackendIoError> {
+        fn len(&self) -> Result<u64, BackendError> {
             self.inner.len()
         }
-        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendIoError> {
+        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
             self.inner.read(offset, out)
         }
-        fn set_len(&self, len: u64) -> Result<(), BackendIoError> {
+        fn set_len(&self, len: u64) -> Result<(), BackendError> {
             if self.dead.load(Ordering::SeqCst) {
                 return Ok(());
             }
             self.inner.set_len(len)
         }
-        fn sync_data(&self) -> Result<(), BackendIoError> {
+        fn sync_data(&self) -> Result<(), BackendError> {
             if self.dead.load(Ordering::SeqCst) {
                 return Ok(());
             }
             self.inner.sync_data()
         }
-        fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendIoError> {
+        fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
             if self.dead.load(Ordering::SeqCst) {
                 return Ok(());
             }
             self.inner.write(offset, data)
         }
+    }
+
+    /// Leaves a database that crashed after a commit, so the next open has to repair it
+    fn crash_after_commit(path: &Path) {
+        let dead = Arc::new(AtomicBool::new(false));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        let db = Database::builder()
+            .create_with_backend(CrashBackend {
+                inner: file_backend(file),
+                dead: Arc::clone(&dead),
+            })
+            .unwrap();
+        let write = db.begin_write().unwrap();
+        {
+            let mut table = write.open_table(TABLE).unwrap();
+            table.insert(0, 9).unwrap();
+        }
+        write.commit().unwrap();
+        dead.store(true, Ordering::SeqCst);
+        drop(db);
     }
 
     /// A writer takes `SHARED_WRITER_BYTE` before `do_repair()` runs, so a reader admitted on that
@@ -166,28 +260,7 @@ mod shared_reader {
     fn a_repairing_writer_does_not_admit_a_shared_reader() {
         for &mode in shared_modes() {
             let tmpfile = tempfile::NamedTempFile::new().unwrap();
-
-            // Crashed after a commit, so the next open has to repair it
-            let dead = Arc::new(AtomicBool::new(false));
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(tmpfile.path())
-                .unwrap();
-            let db = Database::builder()
-                .create_with_backend(CrashBackend {
-                    inner: file_backend(file),
-                    dead: Arc::clone(&dead),
-                })
-                .unwrap();
-            let write = db.begin_write().unwrap();
-            {
-                let mut table = write.open_table(TABLE).unwrap();
-                table.insert(0, 9).unwrap();
-            }
-            write.commit().unwrap();
-            dead.store(true, Ordering::SeqCst);
-            drop(db);
+            crash_after_commit(tmpfile.path());
 
             // The repair callback fires inside do_repair()
             let path = tmpfile.path().to_path_buf();
@@ -217,6 +290,81 @@ mod shared_reader {
             let reader = shared(mode).open_read_only(tmpfile.path()).unwrap();
             assert_eq!(value(&reader), 9);
             drop(repaired);
+        }
+    }
+
+    /// A read-only exclusive-writer open is not a writer, so it leaves the consistent byte free:
+    /// a shared reader that opens while it is under way still finds the database unrepaired
+    #[test]
+    fn a_read_only_exclusive_open_does_not_admit_a_shared_reader() {
+        use std::sync::atomic::AtomicU64;
+
+        for &mode in shared_modes() {
+            let tmpfile = tempfile::NamedTempFile::new().unwrap();
+            crash_after_commit(tmpfile.path());
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let attempts = Arc::new(AtomicU64::new(0));
+            let opener = {
+                let (stop, attempts) = (stop.clone(), attempts.clone());
+                let path = tmpfile.path().to_path_buf();
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        assert!(matches!(
+                            redb::ReadOnlyDatabase::open(&path),
+                            Err(DatabaseError::RepairAborted)
+                        ));
+                        attempts.fetch_add(1, Ordering::Relaxed);
+                    }
+                })
+            };
+            while attempts.load(Ordering::Relaxed) == 0 {
+                std::thread::yield_now();
+            }
+            let admitted = (0..2000)
+                .filter(|_| shared(mode).open_read_only(tmpfile.path()).is_ok())
+                .count();
+            stop.store(true, Ordering::Relaxed);
+            opener.join().unwrap();
+            assert_eq!(
+                admitted, 0,
+                "{mode:?}: a shared reader was admitted to a database that needs repair"
+            );
+        }
+    }
+
+    /// A read that begins while a shared-mode handle refuses an exclusive-writer open does not fail
+    #[test]
+    fn a_refused_exclusive_open_does_not_fail_a_read() {
+        use std::sync::atomic::AtomicU64;
+
+        for &mode in shared_modes() {
+            let tmpfile = tempfile::NamedTempFile::new().unwrap();
+            let db = Arc::new(create(tmpfile.path(), mode));
+            let stop = Arc::new(AtomicBool::new(false));
+            let reads = Arc::new(AtomicU64::new(0));
+            let reader = {
+                let (db, stop, reads) = (db.clone(), stop.clone(), reads.clone());
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        assert_eq!(value(&*db), 0);
+                        reads.fetch_add(1, Ordering::Relaxed);
+                    }
+                })
+            };
+            while reads.load(Ordering::Relaxed) == 0 {
+                std::thread::yield_now();
+            }
+            for _ in 0..2000 {
+                assert!(matches!(
+                    Database::create(tmpfile.path()),
+                    Err(DatabaseError::DatabaseAlreadyOpen)
+                ));
+            }
+            stop.store(true, Ordering::Relaxed);
+            reader
+                .join()
+                .unwrap_or_else(|_| panic!("{mode:?}: a read failed"));
         }
     }
 }
@@ -327,12 +475,105 @@ fn the_concurrency_mode_excludes_incompatible_opens() {
     Database::open(tmpfile.path()).unwrap();
 }
 
+/// Compacts a shared-mode database while another thread loops on `open`, which it refuses
+#[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
+fn compact_beside_refused_opens(open: fn(&std::path::Path) -> Result<(), DatabaseError>) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    for &mode in shared_modes() {
+        let tmpfile = tempfile::NamedTempFile::new().unwrap();
+        let mut builder = Database::builder();
+        builder.set_concurrency_mode(mode);
+        let mut db = builder.create(tmpfile.path()).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let refused = Arc::new(AtomicU64::new(0));
+        let opener = {
+            let (stop, refused) = (stop.clone(), refused.clone());
+            let path = tmpfile.path().to_path_buf();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    assert!(matches!(
+                        open(&path),
+                        Err(DatabaseError::DatabaseAlreadyOpen)
+                    ));
+                    refused.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        };
+        while refused.load(Ordering::Relaxed) == 0 {
+            std::thread::yield_now();
+        }
+        let compacted = (0..300).try_for_each(|_| db.compact(CompactionMode::Balanced).map(|_| ()));
+        stop.store(true, Ordering::Relaxed);
+        opener.join().unwrap();
+        compacted.unwrap_or_else(|err| panic!("{mode:?}: {err:?}"));
+    }
+}
+
+/// An exclusive-writer open that a shared-mode handle refuses takes no active transaction byte,
+/// where its lock would read as a transaction in progress
+#[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
+#[test]
+fn a_refused_exclusive_open_does_not_refuse_a_compaction() {
+    compact_beside_refused_opens(|path| Database::create(path).map(drop));
+}
+
+/// Nor does a read-only one, which looks for a shared-mode writer before it takes those bytes
+#[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
+#[test]
+fn a_refused_read_only_open_does_not_refuse_a_compaction() {
+    compact_beside_refused_opens(|path| redb::ReadOnlyDatabase::open(path).map(drop));
+}
+
+/// A writable open that a read-only handle refuses is refused before it takes anything, so a
+/// read-only open beside that handle never finds it part way through
+#[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
+#[test]
+fn a_refused_writable_open_does_not_refuse_a_read_only_open() {
+    use redb::ReadOnlyDatabase;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    let tmpfile = tempfile::NamedTempFile::new().unwrap();
+    drop(Database::create(tmpfile.path()).unwrap());
+    let _reader = ReadOnlyDatabase::open(tmpfile.path()).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let refused = Arc::new(AtomicU64::new(0));
+    let openers: Vec<_> = shared_modes()
+        .iter()
+        .map(|&mode| {
+            let (stop, refused) = (stop.clone(), refused.clone());
+            let path = tmpfile.path().to_path_buf();
+            std::thread::spawn(move || {
+                let mut builder = Database::builder();
+                builder.set_concurrency_mode(mode);
+                while !stop.load(Ordering::Relaxed) {
+                    assert!(matches!(
+                        builder.open(&path),
+                        Err(DatabaseError::DatabaseAlreadyOpen)
+                    ));
+                    refused.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        })
+        .collect();
+    while refused.load(Ordering::Relaxed) == 0 {
+        std::thread::yield_now();
+    }
+    let opened = (0..2000).try_for_each(|_| ReadOnlyDatabase::open(tmpfile.path()).map(drop));
+    stop.store(true, Ordering::Relaxed);
+    for opener in openers {
+        opener.join().unwrap();
+    }
+    opened.unwrap();
+}
+
 /// A multi-writer check runs on the file as another process last committed it, and the handle
 /// goes on from there: fresh savepoint ids, and a close that commits after what it synced to
 #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
 #[test]
 fn an_integrity_check_syncs_to_a_peers_commits() {
-    #[cfg(feature = "experimental-api-5")]
     use redb::ReadableTable;
     use redb::{ReadableDatabase, TableDefinition};
     const TABLE: TableDefinition<u64, u64> = TableDefinition::new("x");
@@ -384,7 +625,6 @@ fn an_integrity_check_syncs_to_a_peers_commits() {
 #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
 #[test]
 fn a_corrupt_primary_is_not_repaired_from_under_a_peers_read() {
-    #[cfg(feature = "experimental-api-5")]
     use redb::ReadableTable;
     use redb::{ReadableDatabase, TableDefinition};
     use std::io::{Read, Seek, SeekFrom, Write};
@@ -484,7 +724,8 @@ fn an_integrity_check_waits_for_a_peers_write_transaction() {
 mod peer_commits {
     use super::*;
     use redb::{
-        CompactionError, ReadableDatabase, ReadableTable, TableDefinition, TransactionError,
+        CompactionError, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
+        TransactionError,
     };
     use std::path::Path;
 
@@ -607,7 +848,7 @@ mod peer_commits {
 
         db.begin_write().unwrap().abort().unwrap();
         assert!(matches!(
-            db.compact(),
+            db.compact(CompactionMode::Balanced),
             Err(CompactionError::PersistentSavepointExists)
         ));
         let txn = db.begin_write().unwrap();
@@ -627,7 +868,7 @@ mod peer_commits {
         assert!(txn.delete_persistent_savepoint(own_savepoint).unwrap());
         txn.commit().unwrap();
         // Straight to the compaction: it refreshes the savepoints the peer deleted itself
-        db.compact().unwrap();
+        db.compact(CompactionMode::Balanced).unwrap();
     }
 
     #[test]
@@ -704,7 +945,7 @@ mod peer_commits {
             txn.abort().unwrap();
             drop(replacement);
             drop(another_handle);
-            db.compact().unwrap();
+            db.compact(CompactionMode::Balanced).unwrap();
             assert!(db.check_integrity().unwrap());
         }
     }
@@ -819,6 +1060,41 @@ mod peer_commits {
         assert!(db.check_integrity().unwrap());
     }
 
+    /// A transaction dropped while a panic unwinds, like one in a process that was killed, leaves
+    /// the file as long as it grew it. The peer is still on the latest commit, and must adopt
+    /// the file's length all the same, or its own growth asks for a shorter file than there is
+    #[test]
+    fn a_write_transaction_grows_past_a_peers_uncommitted_growth() {
+        const BLOBS: TableDefinition<u64, &[u8]> = TableDefinition::new("blobs");
+        let tmpfile = tempfile::NamedTempFile::new().unwrap();
+        let (db, peer) = two_handles(tmpfile.path());
+        insert(&db, 0);
+
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let txn = peer.begin_write().unwrap();
+            let mut table = txn.open_table(BLOBS).unwrap();
+            let blob = vec![0; 1 << 20];
+            for key in 0..16 {
+                table.insert(key, blob.as_slice()).unwrap();
+            }
+            panic!("unwinding through the transaction");
+        }));
+        assert!(unwound.is_err());
+
+        // Grows the file in steps that start far below the peer's growth
+        let txn = db.begin_write().unwrap();
+        {
+            let mut table = txn.open_table(BLOBS).unwrap();
+            let blob = vec![1; 1024];
+            for key in 0..1000 {
+                table.insert(key, blob.as_slice()).unwrap();
+            }
+        }
+        txn.commit().unwrap();
+        let read = peer.begin_read().unwrap();
+        assert_eq!(read.open_table(BLOBS).unwrap().len().unwrap(), 1000);
+    }
+
     /// A transaction dropped while a panic unwinds leaves its pages in the write buffer, and
     /// the peer can then commit those same pages. The sync discards the buffer, so the page
     /// reads back as the peer committed it.
@@ -852,7 +1128,6 @@ mod peer_commits {
 #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
 #[test]
 fn file_backend_custom_open_supports_shared_modes() {
-    #[cfg(feature = "experimental-api-5")]
     use redb::ReadableTable;
     use redb::{ReadableDatabase, TableDefinition};
 
@@ -937,12 +1212,6 @@ mod unsupported_io_error {
     use std::io;
     use std::ops::Bound;
 
-    // The error type of StorageBackend's I/O methods
-    #[cfg(feature = "experimental-api-5")]
-    type BackendIoError = redb::BackendError;
-    #[cfg(not(feature = "experimental-api-5"))]
-    type BackendIoError = std::io::Error;
-
     #[derive(Debug)]
     struct NoLocks {
         inner: InMemoryBackend,
@@ -961,23 +1230,23 @@ mod unsupported_io_error {
     }
 
     impl StorageBackend for NoLocks {
-        fn len(&self) -> Result<u64, BackendIoError> {
+        fn len(&self) -> Result<u64, BackendError> {
             self.inner.len()
         }
 
-        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendIoError> {
+        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
             self.inner.read(offset, out)
         }
 
-        fn set_len(&self, len: u64) -> Result<(), BackendIoError> {
+        fn set_len(&self, len: u64) -> Result<(), BackendError> {
             self.inner.set_len(len)
         }
 
-        fn sync_data(&self) -> Result<(), BackendIoError> {
+        fn sync_data(&self) -> Result<(), BackendError> {
             self.inner.sync_data()
         }
 
-        fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendIoError> {
+        fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
             self.inner.write(offset, data)
         }
 
@@ -1044,26 +1313,26 @@ mod unsupported_io_error {
     struct UnsupportedSync(InMemoryBackend);
 
     impl StorageBackend for UnsupportedSync {
-        fn len(&self) -> Result<u64, BackendIoError> {
+        fn len(&self) -> Result<u64, BackendError> {
             self.0.len()
         }
 
-        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendIoError> {
+        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
             self.0.read(offset, out)
         }
 
-        fn set_len(&self, len: u64) -> Result<(), BackendIoError> {
+        fn set_len(&self, len: u64) -> Result<(), BackendError> {
             self.0.set_len(len)
         }
 
-        fn sync_data(&self) -> Result<(), BackendIoError> {
+        fn sync_data(&self) -> Result<(), BackendError> {
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "fdatasync is not supported",
             ))?
         }
 
-        fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendIoError> {
+        fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
             self.0.write(offset, data)
         }
     }
@@ -1084,10 +1353,163 @@ mod unsupported_io_error {
     }
 }
 
+/// A lock whose release fails is still held, where it blocks the processes that share the file
+#[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
+mod failed_unlock {
+    use super::*;
+    use redb::{BackendError, ReadableDatabase, StorageBackend, TableDefinition, TransactionError};
+    use std::io;
+    use std::ops::Bound;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const TABLE: TableDefinition<u64, u64> = TableDefinition::new("x");
+
+    /// Fails to release the header lock while `stuck`, and leaves it held
+    #[derive(Debug)]
+    struct StuckHeaderLock {
+        inner: FileBackend,
+        stuck: Arc<AtomicBool>,
+    }
+
+    impl StorageBackend for StuckHeaderLock {
+        fn len(&self) -> Result<u64, BackendError> {
+            self.inner.len()
+        }
+
+        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
+            self.inner.read(offset, out)
+        }
+
+        fn set_len(&self, len: u64) -> Result<(), BackendError> {
+            self.inner.set_len(len)
+        }
+
+        fn sync_data(&self) -> Result<(), BackendError> {
+            self.inner.sync_data()
+        }
+
+        fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
+            self.inner.write(offset, data)
+        }
+
+        fn close(&self) -> Result<(), BackendError> {
+            self.inner.close()
+        }
+
+        fn try_lock_range(&self, start: Bound<u64>, end: Bound<u64>) -> Result<bool, BackendError> {
+            self.inner.try_lock_range(start, end)
+        }
+
+        fn try_lock_shared_range(
+            &self,
+            start: Bound<u64>,
+            end: Bound<u64>,
+        ) -> Result<bool, BackendError> {
+            self.inner.try_lock_shared_range(start, end)
+        }
+
+        fn lock_range(&self, start: Bound<u64>, end: Bound<u64>) -> Result<(), BackendError> {
+            self.inner.lock_range(start, end)
+        }
+
+        fn lock_shared_range(
+            &self,
+            start: Bound<u64>,
+            end: Bound<u64>,
+        ) -> Result<(), BackendError> {
+            self.inner.lock_shared_range(start, end)
+        }
+
+        fn unlock_range(&self, start: Bound<u64>, end: Bound<u64>) -> Result<(), BackendError> {
+            // The header lock is the only one that starts at the first byte of the file
+            if start == Bound::Included(0) && self.stuck.load(Ordering::SeqCst) {
+                return Err(BackendError::Io(io::Error::other(
+                    "the lock could not be released",
+                )));
+            }
+            self.inner.unlock_range(start, end)
+        }
+
+        fn query_lock_range(
+            &self,
+            start: Bound<u64>,
+            end: Bound<u64>,
+        ) -> Result<bool, BackendError> {
+            self.inner.query_lock_range(start, end)
+        }
+    }
+
+    fn write(db: &Database) -> Result<(), redb::Error> {
+        let txn = db.begin_write()?;
+        {
+            let mut table = txn.open_table(TABLE)?;
+            table.insert(0, 0)?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// The database stops working, so that the application closes it, which releases the lock
+    #[test]
+    fn fails_the_database_until_it_is_closed() {
+        let tmpfile = tempfile::NamedTempFile::new().unwrap();
+        let stuck = Arc::new(AtomicBool::new(false));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(tmpfile.path())
+            .unwrap();
+        let mut builder = Database::builder();
+        builder.set_concurrency_mode(ConcurrencyMode::MultiWriter);
+        let db = builder
+            .create_with_backend(StuckHeaderLock {
+                inner: file_backend(file),
+                stuck: stuck.clone(),
+            })
+            .unwrap();
+        let peer = builder.create(tmpfile.path()).unwrap();
+
+        // Every release of the header lock in this transaction fails. Whether the transaction
+        // itself reports that depends on which release came first
+        stuck.store(true, Ordering::SeqCst);
+        let _ = write(&db);
+        stuck.store(false, Ordering::SeqCst);
+
+        assert!(matches!(
+            db.begin_read(),
+            Err(TransactionError::Storage(StorageError::PreviousIo))
+        ));
+        assert!(matches!(
+            db.begin_write(),
+            Err(TransactionError::Storage(StorageError::PreviousIo))
+        ));
+
+        // The lock is still held, so the peer waits for it ...
+        let (tx, rx) = mpsc::channel();
+        let waiting = std::thread::spawn(move || {
+            let result = write(&peer);
+            tx.send(()).unwrap();
+            result.unwrap();
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "the peer was not blocked by the lock that failed to release"
+        );
+
+        // ... until the database is closed
+        drop(db);
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("the peer was still blocked after the database was closed");
+        waiting.join().unwrap();
+    }
+}
+
 #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
 mod reclamation {
     use super::*;
-    #[cfg(feature = "experimental-api-5")]
     use redb::ReadableTable;
     use redb::{ReadableDatabase, TableDefinition};
 
@@ -1156,7 +1578,6 @@ mod reclamation {
 #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
 mod compaction {
     use super::*;
-    #[cfg(feature = "experimental-api-5")]
     use redb::ReadableTable;
     use redb::{
         CompactionError, MultimapTableDefinition, ReadOnlyDatabase, ReadableDatabase,
@@ -1203,14 +1624,14 @@ mod compaction {
             let pinned = reader.begin_read().unwrap();
             assert!(
                 matches!(
-                    writer.compact(),
+                    writer.compact(CompactionMode::Balanced),
                     Err(CompactionError::TransactionInProgress)
                 ),
                 "{mode:?}"
             );
 
             drop(pinned);
-            writer.compact().unwrap();
+            writer.compact(CompactionMode::Balanced).unwrap();
             let read = reader.begin_read().unwrap();
             let t = read.open_table(TABLE).unwrap();
             assert_eq!(t.get(&0).unwrap().unwrap().value(), [1u8; 512].as_slice());
@@ -1260,7 +1681,7 @@ mod compaction {
                 }
                 assert!(
                     matches!(
-                        writer.compact(),
+                        writer.compact(CompactionMode::Balanced),
                         Err(CompactionError::TransactionInProgress)
                     ),
                     "{mode:?}, multimap={multimap}"
@@ -1275,7 +1696,7 @@ mod compaction {
                 assert_eq!(after.branch_pages(), before.branch_pages());
 
                 drop(table);
-                writer.compact().unwrap();
+                writer.compact(CompactionMode::Balanced).unwrap();
             }
         }
     }
@@ -1308,7 +1729,10 @@ mod compaction {
             txn.commit().unwrap();
 
             let before = std::fs::metadata(tmpfile.path()).unwrap().len();
-            assert!(writer.compact().unwrap(), "{mode:?}");
+            assert!(
+                writer.compact(CompactionMode::Balanced).unwrap(),
+                "{mode:?}"
+            );
             let after = std::fs::metadata(tmpfile.path()).unwrap().len();
             assert!(after < before, "{mode:?}: {before} -> {after}");
 
@@ -1318,6 +1742,66 @@ mod compaction {
                 assert_eq!(t.get(&key).unwrap().unwrap().value(), value.as_slice());
             }
             assert!(t.get(&8).unwrap().is_none());
+        }
+    }
+
+    /// A maximum compaction packs the tables under a peer that has the file open, and the
+    /// peer's next read follows the packed trees
+    #[test]
+    fn maximum_compaction_packs_tables_a_peer_has_open() {
+        for &mode in shared_modes() {
+            let tmpfile = tempfile::NamedTempFile::new().unwrap();
+            let mut writer = create(tmpfile.path(), mode);
+            let value = vec![7u8; 100];
+            // Scattered keys leave the leaves partially filled
+            let keys: Vec<u64> = (0..4096u64)
+                .map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                .collect();
+            let txn = writer.begin_write().unwrap();
+            {
+                let mut t = txn.open_table(TABLE).unwrap();
+                for key in &keys {
+                    t.insert(key, value.as_slice()).unwrap();
+                }
+            }
+            txn.commit().unwrap();
+
+            let reader = open_read_only(tmpfile.path(), mode);
+            {
+                let read = reader.begin_read().unwrap();
+                let t = read.open_table(TABLE).unwrap();
+                assert_eq!(t.len().unwrap(), 4096);
+            }
+
+            let txn = writer.begin_write().unwrap();
+            {
+                let mut t = txn.open_table(TABLE).unwrap();
+                for key in keys.iter().step_by(2) {
+                    t.remove(key).unwrap();
+                }
+            }
+            txn.commit().unwrap();
+
+            writer.compact(CompactionMode::Balanced).unwrap();
+            let balanced = std::fs::metadata(tmpfile.path()).unwrap().len();
+            assert!(writer.compact(CompactionMode::Maximum).unwrap(), "{mode:?}");
+            let maximum = std::fs::metadata(tmpfile.path()).unwrap().len();
+            assert!(maximum < balanced, "{mode:?}: {balanced} -> {maximum}");
+
+            let read = reader.begin_read().unwrap();
+            let t = read.open_table(TABLE).unwrap();
+            assert_eq!(t.len().unwrap(), 2048);
+            for (i, key) in keys.iter().enumerate() {
+                let stored = t.get(key).unwrap();
+                if i % 2 == 0 {
+                    assert!(stored.is_none());
+                } else {
+                    assert_eq!(stored.unwrap().value(), value.as_slice());
+                }
+            }
+            drop(t);
+            drop(read);
+            assert!(writer.check_integrity().unwrap(), "{mode:?}");
         }
     }
 }

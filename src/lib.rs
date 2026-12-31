@@ -1,4 +1,4 @@
-#![cfg_attr(redb_no_std, no_std)]
+#![cfg_attr(not(feature = "std"), no_std)]
 #![deny(clippy::all, clippy::pedantic, clippy::disallowed_methods)]
 #![allow(
     clippy::if_not_else,
@@ -61,8 +61,8 @@
 //!
 //! # Crate features
 //!
-//! - `std`: enabled by default. With `experimental-api-5` on, disable it to build redb as a
-//!   `no_std` crate; see the README for what that mode requires and leaves out.
+//! - `std`: enabled by default. Disable it to build redb as a `no_std` crate; see the README for
+//!   what that mode requires and leaves out.
 //!
 //! [lmdb]: https://www.lmdb.tech/doc/
 //! [design]: https://github.com/cberner/redb/blob/master/docs/design.md
@@ -71,39 +71,32 @@
 // std builds.
 extern crate alloc;
 
-pub use db::ConcurrencyMode;
 pub use db::{
     Builder, CacheStats, Database, MultimapTableDefinition, MultimapTableHandle, ReadOnlyDatabase,
-    ReadableDatabase, RepairSession, StorageBackend, TableDefinition, TableHandle,
+    ReadableDatabase, RepairSession, StorageBackend, StorageUsage, TableDefinition, TableHandle,
     UntypedMultimapTableHandle, UntypedTableHandle,
 };
+pub use db::{CompactionMode, ConcurrencyMode};
 pub use error::{
     BackendError, CommitError, CompactionError, CursorError, DatabaseError, Error, SavepointError,
     SetDurabilityError, StorageError, TableError, TransactionError,
 };
-#[cfg(feature = "experimental-api-5")]
 pub use error::{TableTypeMismatch, TypeDefinitionInfo};
-#[cfg(feature = "experimental-api-5")]
 pub use key_range::KeyRange;
-#[cfg(feature = "experimental-niches")]
 pub use legacy_types::Legacy;
 pub use multimap_table::{
     MultimapRange, MultimapTable, MultimapValue, OwnedMultimapRange, OwnedMultimapValue,
     ReadOnlyMultimapTable, ReadOnlyUntypedMultimapTable, ReadableMultimapTable,
 };
 pub use table::{
-    Cursor, CursorMut, Entry, ExtractIf, OwnedAccessGuard, OwnedRange, Range, ReadOnlyTable,
-    ReadOnlyUntypedTable, ReadableTable, ReadableTableMetadata, Table, TableStats,
+    Cursor, CursorMut, DeleteBatch, Entry, ExtractIf, OccupiedEntry, OwnedAccessGuard, OwnedRange,
+    Range, ReadOnlyTable, ReadOnlyUntypedTable, ReadableTable, ReadableTableMetadata, Table,
+    TableStats, VacantEntry,
 };
-#[cfg(feature = "experimental-api-5")]
-pub use table::{OccupiedEntry, VacantEntry};
-/// A view into an occupied entry in a [`Table`]. It is part of the [`Entry`] enum.
-#[cfg(not(feature = "experimental-api-5"))]
-pub type OccupiedEntry<'a, K, V> = table::OccupiedEntry<'a, 'a, K, V>;
-/// A view into a vacant entry in a [`Table`]. It is part of the [`Entry`] enum.
-#[cfg(not(feature = "experimental-api-5"))]
-pub type VacantEntry<'a, K, V> = table::VacantEntry<'a, 'a, K, V>;
-pub use transactions::{DatabaseStats, Durability, ReadTransaction, WriteTransaction};
+pub use transaction_tracker::{SnapshotDiagnostics, SnapshotInfo, SnapshotKind};
+pub use transactions::{
+    AllocationStats, DatabaseStats, Durability, PinnedSpace, ReadTransaction, WriteTransaction,
+};
 pub use tree_store::{AccessGuard, AccessGuardMut, AccessGuardMutInPlace, Savepoint};
 pub use types::{Key, MutInPlaceValue, TypeName, Value};
 
@@ -113,9 +106,7 @@ pub mod backends;
 mod complex_types;
 mod db;
 mod error;
-#[cfg(feature = "experimental-api-5")]
 mod key_range;
-#[cfg(feature = "experimental-niches")]
 mod legacy_types;
 mod multimap_table;
 mod sealed;
@@ -130,7 +121,7 @@ mod types;
 // core cannot tell whether the current thread is unwinding, and redb's Drop impls consult that in
 // opposite ways, so neither constant is safe to assume. Restricted to panic = "abort" instead,
 // where nothing unwinds and panicking() below is vacuously correct.
-#[cfg(all(redb_no_std, panic = "unwind"))]
+#[cfg(all(not(feature = "std"), panic = "unwind"))]
 compile_error!(
     "redb is being built without the standard library, because its \"std\" feature is disabled \
      (for example by `default-features = false`). Enable the \"std\" feature, or set \
@@ -146,12 +137,12 @@ compile_error!(
      AtomicU64. Disable the feature on this target."
 );
 
-#[cfg(not(redb_no_std))]
+#[cfg(feature = "std")]
 pub(crate) fn panicking() -> bool {
     std::thread::panicking()
 }
 
-#[cfg(redb_no_std)]
+#[cfg(not(feature = "std"))]
 pub(crate) fn panicking() -> bool {
     false
 }

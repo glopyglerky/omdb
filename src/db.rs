@@ -1,10 +1,10 @@
 use crate::BackendError;
-use crate::transaction_tracker::{SavepointId, TransactionId, TransactionTracker};
+use crate::transaction_tracker::{PinId, SavepointId, TransactionId, TransactionTracker};
 use crate::transactions::AllocatorStateLatch;
 use crate::tree_store::ReadOnlyBackend;
 use crate::tree_store::{
-    AllocationPolicy, BtreeHeader, HeaderGuard, InternalTableDefinition, PAGE_SIZE, PageHint,
-    PageNumber, PageResolver, SerializedSavepoint, ShrinkPolicy, TableTree, TableType,
+    AllocationPolicy, BtreeHeader, HeaderGuard, HeaderHold, InternalTableDefinition, PAGE_SIZE,
+    PageHint, PageNumber, PageResolver, SerializedSavepoint, ShrinkPolicy, TableTree, TableType,
     TransactionalMemory, WriterLock,
 };
 use crate::types::{Key, Value};
@@ -23,36 +23,50 @@ use core::fmt::{Debug, Display, Formatter};
 use alloc::sync::Arc;
 use core::marker::PhantomData;
 use core::ops::{Bound, Range};
-#[cfg(all(not(redb_no_std), not(feature = "experimental-api-5")))]
-use std::fs::File;
-#[cfg(not(redb_no_std))]
+#[cfg(feature = "std")]
 use std::fs::OpenOptions;
-#[cfg(not(redb_no_std))]
+#[cfg(feature = "std")]
 use std::path::Path;
 
 use crate::error::TransactionError;
-use crate::sealed::{Sealed, SealedInApi5};
+use crate::sealed::Sealed;
 use crate::transactions::{
     ALLOCATOR_STATE_TABLE_NAME, AllocatorStateKey, AllocatorStateTree, DATA_ALLOCATED_TABLE,
     DATA_FREED_TABLE, PageList, SAVEPOINT_TABLE, SYSTEM_FREED_TABLE, SystemTableDefinition,
     TransactionIdWithPagination,
 };
-#[cfg(not(redb_no_std))]
+#[cfg(feature = "std")]
 use crate::tree_store::file_backend::FileBackend;
 #[cfg(feature = "logging")]
 use log::{debug, warn};
 
-// The error type of the I/O methods of StorageBackend
-#[cfg(feature = "experimental-api-5")]
-pub(crate) type BackendIoError = BackendError;
-#[cfg(not(feature = "experimental-api-5"))]
-pub(crate) type BackendIoError = std::io::Error;
+/// The current size of the backing storage, measured independently of the allocator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StorageUsage {
+    /// Backend length in bytes, including any sparse holes and file headers.
+    pub length: u64,
+    /// Filesystem allocation in bytes when available (Unix file backends use
+    /// `st_blocks * 512`). This can differ from length and include shared extents.
+    pub allocated_block_bytes: Option<u64>,
+}
+
+impl StorageUsage {
+    /// Observed decrease in allocated blocks in bytes between measurements of
+    /// the same file. Returns zero for growth and None for unsupported backends.
+    /// Snapshots, clones or delayed allocation can make volume free space differ.
+    pub fn reclaimed_block_bytes_since(self, before: Self) -> Option<u64> {
+        Some(
+            before
+                .allocated_block_bytes?
+                .saturating_sub(self.allocated_block_bytes?),
+        )
+    }
+}
 
 #[allow(clippy::len_without_is_empty)]
 /// Implements persistent storage for a database.
 ///
-/// Failures are reported as [`BackendError`]. Without `experimental-api-5`, the I/O methods report
-/// [`std::io::Error`](https://doc.rust-lang.org/std/io/struct.Error.html) instead.
+/// Failures are reported as [`BackendError`].
 ///
 /// Locking is optional. Backends that implement it must override the lock methods. Locks belong to
 /// a backend instance and must conflict with locks held by independently opened instances,
@@ -80,23 +94,31 @@ pub(crate) type BackendIoError = std::io::Error;
 /// whether it is returned as `BackendError::Io` or wrapped in `BackendError::Other`.
 pub trait StorageBackend: 'static + Debug + Send + Sync {
     /// Gets the current length of the storage.
-    fn len(&self) -> core::result::Result<u64, BackendIoError>;
+    fn len(&self) -> core::result::Result<u64, BackendError>;
+
+    /// Measures the current length and, if available, allocated block bytes.
+    fn storage_usage(&self) -> core::result::Result<StorageUsage, BackendError> {
+        Ok(StorageUsage {
+            length: self.len()?,
+            allocated_block_bytes: None,
+        })
+    }
 
     /// Reads the specified array of bytes from the storage.
     ///
     /// If `out.len()` + `offset` exceeds the length of the storage an appropriate `Error` must be returned.
-    fn read(&self, offset: u64, out: &mut [u8]) -> core::result::Result<(), BackendIoError>;
+    fn read(&self, offset: u64, out: &mut [u8]) -> core::result::Result<(), BackendError>;
 
     /// Sets the length of the storage.
     ///
     /// New positions in the storage must be initialized to zero.
-    fn set_len(&self, len: u64) -> core::result::Result<(), BackendIoError>;
+    fn set_len(&self, len: u64) -> core::result::Result<(), BackendError>;
 
     /// Syncs all buffered data with the persistent storage.
-    fn sync_data(&self) -> core::result::Result<(), BackendIoError>;
+    fn sync_data(&self) -> core::result::Result<(), BackendError>;
 
     /// Writes the specified array to the storage.
-    fn write(&self, offset: u64, data: &[u8]) -> core::result::Result<(), BackendIoError>;
+    fn write(&self, offset: u64, data: &[u8]) -> core::result::Result<(), BackendError>;
 
     /// Release any resources held by the backend
     ///
@@ -107,7 +129,7 @@ pub trait StorageBackend: 'static + Debug + Send + Sync {
     /// point, when that transaction completes, or if opening the database fails. For a read-only
     /// database, it is called by `ReadOnlyDatabase::close()`, or once the database and all of its
     /// read transactions have been dropped
-    fn close(&self) -> core::result::Result<(), BackendIoError> {
+    fn close(&self) -> core::result::Result<(), BackendError> {
         Ok(())
     }
 
@@ -161,6 +183,10 @@ pub trait StorageBackend: 'static + Debug + Send + Sync {
     ///
     /// The range passed will exactly match a range successfully locked by one of the lock methods.
     ///
+    /// If it fails, the lock is taken to be still held: every later operation on the database
+    /// returns [`StorageError::PreviousIo`], until the database is closed and [`Self::close`]
+    /// releases the lock.
+    ///
     /// Defaults to [`BackendError::Unsupported`].
     fn unlock_range(
         &self,
@@ -183,7 +209,7 @@ pub trait StorageBackend: 'static + Debug + Send + Sync {
     }
 }
 
-#[cfg_attr(redb_no_std, allow(dead_code))]
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
 pub(crate) const FULL_RANGE: (Bound<u64>, Bound<u64>) = (Bound::Unbounded, Bound::Unbounded);
 
 #[cfg_attr(not(any(windows, unix, target_os = "wasi")), allow(dead_code))]
@@ -200,6 +226,14 @@ pub(crate) const SHARED_WRITER_BYTE: u64 = LOCK_BASE + 1;
 /// Held shared by every read-only multi-process handle while the database is open, so that a
 /// exclusive-writer open conflicts with a live reader no matter what the reader is doing.
 pub(crate) const SHARED_READER_BYTE: u64 = LOCK_BASE + 2;
+/// The first range an exclusive writer takes of its whole-file lock: from the shared writer byte
+/// up to the backend's bytes. It starts with the shared writer byte and the shared reader byte.
+/// Every shared-mode handle holds one of the two, so it refuses the writer whichever of them has
+/// the database open.
+pub(crate) const MODE_RANGE: (Bound<u64>, Bound<u64>) = (
+    Bound::Included(SHARED_WRITER_BYTE),
+    Bound::Excluded(BACKEND_LOCK_RANGE.start),
+);
 /// Held shared by a read-only exclusive-writer handle as part of its whole-file lock. Such a
 /// handle leaves `SHARED_WRITER_BYTE` free, so a multi-writer open, which takes only that byte,
 /// must probe this one to find it.
@@ -207,25 +241,23 @@ pub(crate) const WHOLE_FILE_READER_BYTE: u64 = LOCK_BASE + 3;
 /// Held shared by a writing process from the moment its open is complete -- past recovery and
 /// the allocator load -- until it closes: the file is consistent, and the recovery flag, set from
 /// here on, means only that a writer is live. `SHARED_WRITER_BYTE` is taken before recovery, so
-/// it cannot say that; this byte can.
+/// it cannot say that; this byte can. Only a writer holds it: a read-only exclusive-writer handle
+/// leaves it out of its whole-file lock.
 pub(crate) const CONSISTENT_BYTE: u64 = LOCK_BASE + 4;
 /// One byte per generation of the locking protocol. A handle holds a shared lock on the byte of
 /// the generation it implements while the database is open, and an open fails while a byte of
 /// another generation is locked. Processes that disagree on what the other lock bytes mean
 /// therefore never share a file. Each change to the protocol that a released version cannot
-/// follow takes the next byte.
-pub(crate) const PROTOCOL_GENERATION_BYTES: Range<u64> = LOCK_BASE + 5..LOCK_BASE + 69;
+/// follow takes the next byte. The last byte is never a generation's own: a reader of 4.5 or 4.6
+/// that finds it locked skips the generation check.
+pub(crate) const PROTOCOL_GENERATION_BYTES: Range<u64> = LOCK_BASE + 5..LOCK_BASE + 70;
 /// The byte of the generation this version implements.
 pub(crate) const PROTOCOL_GENERATION_BYTE: u64 = PROTOCOL_GENERATION_BYTES.start;
 const _: () = assert!(
     PROTOCOL_GENERATION_BYTE >= PROTOCOL_GENERATION_BYTES.start
-        && PROTOCOL_GENERATION_BYTE < PROTOCOL_GENERATION_BYTES.end
+        && PROTOCOL_GENERATION_BYTE < PROTOCOL_GENERATION_BYTES.end - 1
 );
-/// Never locked, except within an exclusive writer's whole range. A reader of 4.3 or 4.4 holds it
-/// along with every generation byte, so a reader that finds it locked skips the generation check,
-/// except under `experimental-api-5`.
-pub(crate) const LEGACY_READER_BYTE: u64 = PROTOCOL_GENERATION_BYTES.end;
-const _: () = assert!(LEGACY_READER_BYTE < BACKEND_LOCK_RANGE.start);
+const _: () = assert!(PROTOCOL_GENERATION_BYTES.end <= BACKEND_LOCK_RANGE.start);
 /// Base of the "active transaction range": a handle reading transaction `t` holds `TXN_BASE + t`
 /// shared for as long as it is reading it
 pub(crate) const TXN_BASE: u64 = LOCK_BASE + 1024;
@@ -478,7 +510,7 @@ impl Drop for WriteSlot {
 pub(crate) enum TransactionGuard {
     Read {
         tracker: Arc<TransactionTracker>,
-        transaction_id: TransactionId,
+        pin: PinId,
         // `Some` while this guard owns the transaction's reference, carrying what the tracker
         // needs to release it. `None` when a savepoint becomes persistent: the database
         // owns the reference from then on and releases it when the savepoint is deleted
@@ -498,13 +530,13 @@ pub(crate) enum TransactionGuard {
 
 impl TransactionGuard {
     pub(crate) fn new_read(
-        transaction_id: TransactionId,
+        pin: PinId,
         tracker: Arc<TransactionTracker>,
         mem: &Arc<TransactionalMemory>,
     ) -> Self {
         Self::Read {
             tracker,
-            transaction_id,
+            pin,
             reference: Some(mem.clone()),
         }
     }
@@ -516,7 +548,7 @@ impl TransactionGuard {
     ) -> Self {
         Self::Read {
             tracker,
-            transaction_id,
+            pin: PinId::untracked(transaction_id),
             reference: None,
         }
     }
@@ -529,6 +561,18 @@ impl TransactionGuard {
             unreachable!("only a read transaction's reference may be leaked")
         };
         drop(reference.take());
+    }
+
+    pub(crate) fn pin(&self) -> PinId {
+        let Self::Read {
+            reference: Some(_),
+            pin,
+            ..
+        } = self
+        else {
+            unreachable!("a new savepoint owns a read reference")
+        };
+        *pin
     }
 
     pub(crate) fn owns_reference(&self) -> bool {
@@ -548,9 +592,9 @@ impl TransactionGuard {
         tracker: Arc<TransactionTracker>,
         mem: &Arc<TransactionalMemory>,
     ) -> Result<(Self, Option<BtreeHeader>)> {
-        let (id, root) = tracker.register_read_transaction(mem)?;
+        let (pin, root) = tracker.register_read_transaction(mem)?;
 
-        Ok((Self::new_read(id, tracker, mem), root))
+        Ok((Self::new_read(pin, tracker, mem), root))
     }
 
     pub(crate) fn new_write(
@@ -571,9 +615,8 @@ impl TransactionGuard {
 
     pub(crate) fn id(&self) -> TransactionId {
         match self {
-            Self::Read { transaction_id, .. } | Self::Write { transaction_id, .. } => {
-                *transaction_id
-            }
+            Self::Read { pin, .. } => pin.0,
+            Self::Write { transaction_id, .. } => *transaction_id,
             Self::Untracked => {
                 panic!("TransactionGuard::id() called on an untracked guard")
             }
@@ -586,11 +629,11 @@ impl Drop for TransactionGuard {
         match self {
             Self::Read {
                 tracker,
-                transaction_id,
                 reference,
+                pin,
             } => {
                 if let Some(mem) = reference {
-                    tracker.deallocate_read_transaction(mem, *transaction_id);
+                    tracker.deallocate_read_transaction(mem, *pin);
                 }
             }
             Self::Write { slot, .. } => {
@@ -602,7 +645,7 @@ impl Drop for TransactionGuard {
     }
 }
 
-pub trait ReadableDatabase: SealedInApi5 {
+pub trait ReadableDatabase: Sealed {
     /// Begins a read transaction
     ///
     /// Captures a snapshot of the database, so that only data committed before calling this method
@@ -616,6 +659,21 @@ pub trait ReadableDatabase: SealedInApi5 {
     ///
     /// Note: these metrics are only collected when the "`cache_metrics`" feature is enabled
     fn cache_stats(&self) -> CacheStats;
+
+    /// Samples at most `limit` of the oldest local snapshot registrations.
+    ///
+    /// Counts and writer state are always available. For individual records,
+    /// enable [`Builder::set_snapshot_tracking`] before opening the database.
+    /// Includes savepoints known to this writer, including those staged for
+    /// creation or deletion. A read-only handle tracks only its own readers.
+    /// In multi-writer mode, peer savepoint changes are synchronized at the next
+    /// write transaction. This never enumerates readers of other handles.
+    fn snapshot_diagnostics(&self, limit: usize) -> crate::SnapshotDiagnostics;
+
+    /// Samples the backing storage without opening a transaction or flushing
+    /// buffered writes. Compare samples taken under exclusive ownership to
+    /// attribute a change to a particular maintenance operation.
+    fn storage_usage(&self) -> Result<StorageUsage>;
 }
 
 /// A redb database opened in read-only mode
@@ -682,11 +740,24 @@ impl ReadableDatabase for ReadOnlyDatabase {
     fn cache_stats(&self) -> CacheStats {
         self.mem.cache_stats()
     }
+
+    fn snapshot_diagnostics(&self, limit: usize) -> crate::SnapshotDiagnostics {
+        self.transaction_tracker.snapshot_diagnostics(limit)
+    }
+
+    fn storage_usage(&self) -> Result<StorageUsage> {
+        self.mem.storage_usage()
+    }
 }
 
 impl ReadOnlyDatabase {
     /// Opens an existing redb database.
-    #[cfg(not(redb_no_std))]
+    ///
+    /// The open trusts the file: if it was corrupted outside redb, the open and the reads after
+    /// it may panic, or take time out of proportion to the size of the file.
+    /// [`Builder::set_check_integrity_on_open`] reports corruption as
+    /// [`StorageError::Corrupted`] instead.
+    #[cfg(feature = "std")]
     pub fn open(path: impl AsRef<Path>) -> Result<ReadOnlyDatabase, DatabaseError> {
         Builder::new().open_read_only(path)
     }
@@ -701,13 +772,9 @@ impl ReadOnlyDatabase {
         Ok(self.mem.close(None)?)
     }
 
-    fn new(
-        file: Box<dyn StorageBackend>,
-        page_size: usize,
-        region_size: Option<u64>,
-        cache_size: usize,
-        concurrency_mode: ConcurrencyMode,
-    ) -> Result<Self, DatabaseError> {
+    fn new(file: Box<dyn StorageBackend>, builder: &Builder) -> Result<Self, DatabaseError> {
+        let concurrency_mode = builder.concurrency_mode;
+        let check_integrity = builder.check_integrity_on_open;
         #[cfg(feature = "logging")]
         let file_path = format!("{file:?}");
         #[cfg(feature = "logging")]
@@ -715,33 +782,77 @@ impl ReadOnlyDatabase {
         let (mem, _writer_lock) = TransactionalMemory::new(
             Box::new(ReadOnlyBackend::new(file)),
             false,
-            page_size,
-            region_size,
-            cache_size,
+            builder.page_size,
+            None,
+            builder.cache_size,
             true,
             concurrency_mode,
         )?;
         let mem = Arc::new(mem);
-        // A reader beside a multi-process writer never allocates, so it loads no allocator state
-        if !concurrency_mode.is_multi_process_writable() {
+        let next_transaction_id = mem.get_last_committed_transaction_id()?.next();
+        let transaction_tracker = Arc::new(TransactionTracker::with_tracking(
+            next_transaction_id,
+            builder.track_snapshots,
+        ));
+        if concurrency_mode.is_multi_process_writable() {
+            // A reader beside a multi-process writer never allocates, so it loads no allocator
+            // state
+            if check_integrity {
+                Self::verify_latest_commit(&mem, &transaction_tracker)?;
+            }
+        } else {
+            // An integrity check verifies the file before the unverified read of the system tree
+            // that finding the recorded allocator state takes
+            if check_integrity {
+                Database::rebuild_verified_allocator_state(&mem)?;
+            }
             // If the last transaction used 2-phase commit and updated the allocator state table, then
             // we can just load the allocator state from there. Otherwise, we need a full repair
-            if let Some(tree) = Database::get_allocator_state_table(&mem)? {
-                mem.load_allocator_state(&tree)?;
-            } else {
-                #[cfg(feature = "logging")]
-                warn!("Database {file_path:?} not shutdown cleanly. Repair required");
-                return Err(DatabaseError::RepairAborted);
+            match Database::get_allocator_state_table(&mem)? {
+                // The check rebuilt the state that would be loaded
+                Some(_) if check_integrity => {}
+                Some(tree) => mem.load_allocator_state(&tree)?,
+                None => {
+                    #[cfg(feature = "logging")]
+                    warn!("Database {file_path:?} not shutdown cleanly. Repair required");
+                    return Err(DatabaseError::RepairAborted);
+                }
             }
         }
 
-        let next_transaction_id = mem.get_last_committed_transaction_id()?.next();
-        let db = Self {
+        Ok(Self {
             mem,
-            transaction_tracker: Arc::new(TransactionTracker::new(next_transaction_id)),
-        };
+            transaction_tracker,
+        })
+    }
 
-        Ok(db)
+    // Verifies the latest commit as a read transaction sees it. Another process may be writing
+    // to the file, so neither the system tree nor the allocator state can be checked: only a
+    // snapshot's data tree is kept from being reclaimed while it is walked.
+    fn verify_latest_commit(
+        mem: &Arc<TransactionalMemory>,
+        transaction_tracker: &Arc<TransactionTracker>,
+    ) -> Result {
+        let (guard, root) = TransactionGuard::allocate_read(transaction_tracker.clone(), mem)?;
+        let tables = TableTree::new(
+            root,
+            PageHint::None,
+            Arc::new(guard),
+            PageResolver::new(mem.clone()),
+        )?;
+        if !tables.verify_checksums()? {
+            return Err(StorageError::Corrupted(
+                "Committed trees are corrupted".to_string(),
+            ));
+        }
+        // Stored in the commit slot rather than in a page, so no page checksum covers it
+        if tables.count_tables()? != root.map_or(0, |header| header.length) {
+            return Err(StorageError::Corrupted(
+                "Committed table counts do not match the database trees".to_string(),
+            ));
+        }
+
+        Ok(())
     }
 }
 
@@ -812,6 +923,14 @@ impl ReadableDatabase for Database {
     fn cache_stats(&self) -> CacheStats {
         self.mem.cache_stats()
     }
+
+    fn snapshot_diagnostics(&self, limit: usize) -> crate::SnapshotDiagnostics {
+        self.transaction_tracker.snapshot_diagnostics(limit)
+    }
+
+    fn storage_usage(&self) -> Result<StorageUsage> {
+        self.mem.storage_usage()
+    }
 }
 
 impl Database {
@@ -819,7 +938,7 @@ impl Database {
     /// * if the file does not exist, or is an empty file, a new database will be initialized in it
     /// * if the file is a valid redb database, it will be opened
     /// * otherwise this function will return an error
-    #[cfg(not(redb_no_std))]
+    #[cfg(feature = "std")]
     pub fn create(path: impl AsRef<Path>) -> Result<Database, DatabaseError> {
         Self::builder().create(path)
     }
@@ -829,7 +948,7 @@ impl Database {
     /// The open trusts a file that was shut down cleanly and may panic if it was corrupted outside
     /// redb. [`Builder::set_check_integrity_on_open`] reports corruption as
     /// [`StorageError::Corrupted`] instead.
-    #[cfg(not(redb_no_std))]
+    #[cfg(feature = "std")]
     pub fn open(path: impl AsRef<Path>) -> Result<Database, DatabaseError> {
         Self::builder().open(path)
     }
@@ -1227,10 +1346,12 @@ impl Database {
         )?)
     }
 
-    /// Compacts the database file
+    /// Compacts the database file, as thoroughly as `mode` asks
     ///
-    /// Returns `true` if compaction was performed, and `false` if no futher compaction was possible
-    pub fn compact(&mut self) -> Result<bool, CompactionError> {
+    /// Returns whether pages were moved or packed. For [`CompactionMode::Trim`],
+    /// returns whether the backing storage became shorter. Use
+    /// [`ReadableDatabase::storage_usage`] to measure allocated blocks separately.
+    pub fn compact(&mut self, mode: CompactionMode) -> Result<bool, CompactionError> {
         // These checks must run before begin_write(): the caller may legally hold an open
         // WriteTransaction (it is not lifetime-bound to the Database), on which begin_write()
         // below would wait forever. Savepoints must be diagnosed before read references,
@@ -1282,12 +1403,17 @@ impl Database {
         // Use 2-phase commit to avoid any possible security issues. Plus this compaction is going to be so slow that it doesn't matter.
         // Once https://github.com/cberner/redb/issues/829 is fixed, we should upgrade this to use quick-repair -- that way the user
         // can cancel the compaction without requiring a full repair afterwards
-        let txn = self
-            .begin_write_with(writer_lock.as_ref(), header_lock.as_ref())
-            .map_err(|e| e.into_storage_error())?;
+        let mut txn = begin_write_with_allocation_policy(
+            &self.transaction_tracker,
+            &self.mem,
+            writer_lock.as_ref(),
+            header_lock.as_ref(),
+            AllocationPolicy::Lowest,
+        )
+        .map_err(|e| e.into_storage_error())?;
         // Re-check inside the write transaction: a concurrent writer may have created a
         // savepoint between the checks above and the start of this transaction.
-        if txn.list_persistent_savepoints()?.next().is_some() {
+        if txn.has_persistent_savepoints()? {
             return Err(CompactionError::PersistentSavepointExists);
         }
         if self.transaction_tracker.any_savepoint_exists() {
@@ -1305,6 +1431,17 @@ impl Database {
         {
             return Err(CompactionError::TransactionInProgress);
         }
+        if mode == CompactionMode::Trim {
+            // A single normal commit. In particular, keep the allocator record
+            // required by a multi-writer peer, and publish before truncating.
+            let before = self.storage_usage()?.length;
+            txn.disable_post_commit_free();
+            txn.set_two_phase_commit(true);
+            txn.set_shrink_policy(ShrinkPolicy::Maximum);
+            txn.commit_with(header_lock.as_ref())
+                .map_err(|e| e.into_storage_error())?;
+            return Ok(self.storage_usage()?.length < before);
+        }
         txn.abort()?;
         // Commit to free up any pending free pages
         self.drain_pending_free_pages(
@@ -1313,17 +1450,20 @@ impl Database {
             header_lock.as_ref(),
         )?;
 
-        let mut compacted = false;
-        // Iteratively compact until no progress is made
+        // Packed before the pages are moved, so that the moves fill the space that packing frees
+        let mut compacted = mode == CompactionMode::Maximum
+            && self.pack_tables(writer_lock.as_ref(), header_lock.as_ref())?;
+        // Iteratively compact until no progress is made. A pass considers a bounded number of the
+        // highest pages. When none of them moved, the next pass leaves out the orders that found
+        // no free page below them, so that it reaches the smaller pages under those
+        let mut order_limit = u8::MAX;
         loop {
-            let mut progress = false;
-
             let mut txn = self
                 .begin_write_with(writer_lock.as_ref(), header_lock.as_ref())
                 .map_err(|e| e.into_storage_error())?;
             txn.skip_allocator_state_record();
-            if txn.compact_pages()? {
-                progress = true;
+            let (progress, stuck_order) = txn.compact_pages(order_limit)?;
+            if progress {
                 txn.commit_with(header_lock.as_ref())
                     .map_err(|e| e.into_storage_error())?;
             } else {
@@ -1338,11 +1478,14 @@ impl Database {
                 header_lock.as_ref(),
             )?;
 
-            if !progress {
+            if progress {
+                compacted = true;
+                order_limit = u8::MAX;
+            } else if let Some(order) = stuck_order.filter(|order| *order > 0) {
+                order_limit = order;
+            } else {
                 break;
             }
-
-            compacted = true;
         }
 
         // In multi-writer mode the file's latest commit records the allocator state, for the
@@ -1360,6 +1503,36 @@ impl Database {
         }
 
         Ok(compacted)
+    }
+
+    // Packs the tables into as few pages as their entries fit, a bounded pass per commit, until a
+    // pass finds nothing left to pack. Returns whether any table changed
+    fn pack_tables(
+        &self,
+        writer_lock: Option<&Arc<WriterLock>>,
+        header_lock: Option<&HeaderGuard<'_>>,
+    ) -> Result<bool, CompactionError> {
+        let mut packed = false;
+        loop {
+            // The packed pages fill the lowest free pages, such as those earlier passes freed
+            let mut txn = begin_write_with_allocation_policy(
+                &self.transaction_tracker,
+                &self.mem,
+                writer_lock,
+                header_lock,
+                AllocationPolicy::Lowest,
+            )
+            .map_err(|e| e.into_storage_error())?;
+            txn.skip_allocator_state_record();
+            if !txn.pack_tables()? {
+                txn.abort()?;
+                return Ok(packed);
+            }
+            txn.commit_with(header_lock)
+                .map_err(|e| e.into_storage_error())?;
+            self.drain_pending_free_pages(ShrinkPolicy::Maximum, writer_lock, header_lock)?;
+            packed = true;
+        }
     }
 
     fn drain_pending_free_pages(
@@ -1671,20 +1844,7 @@ impl Database {
             #[cfg(debug_assertions)]
             Self::mark_allocated_page_for_debug(mem)?;
         } else {
-            if !Self::verify_primary_checksums(mem.clone())? {
-                return Err(StorageError::Corrupted(
-                    "Cannot rebuild allocator state: committed trees are corrupted".to_string(),
-                ));
-            }
-            // Freed-page tables retain the pages that readers and persistent savepoints still
-            // reference. Rebuilding must keep those allocated as well as the current trees.
-            let roots = Self::rebuild_allocator_state(mem, &|_| {})
-                .map_err(DatabaseError::into_storage_error_or_corrupted)?;
-            if roots != [mem.get_data_root(), mem.get_system_root()] {
-                return Err(StorageError::Corrupted(
-                    "Committed table counts do not match the database trees".to_string(),
-                ));
-            }
+            Self::rebuild_verified_allocator_state(mem)?;
         }
         // Loaded or rebuilt, this state holds none of the pages leaked by a transaction that
         // was dropped while a panic unwound. The next commit can record it again.
@@ -1693,19 +1853,36 @@ impl Database {
         Ok(())
     }
 
+    // Verifies the committed trees and rebuilds the allocator state from them, without writing to
+    // the file. The checksums alone would accept a page that two parents share; the rebuild
+    // rejects one, since it finds the page already allocated.
+    fn rebuild_verified_allocator_state(mem: &Arc<TransactionalMemory>) -> Result {
+        if !Self::verify_primary_checksums(mem.clone())? {
+            return Err(StorageError::Corrupted(
+                "Committed trees are corrupted".to_string(),
+            ));
+        }
+        // Freed-page tables retain the pages that readers and persistent savepoints still
+        // reference. Rebuilding must keep those allocated as well as the current trees.
+        let roots = Self::rebuild_allocator_state(mem, &|_| {})
+            .map_err(DatabaseError::into_storage_error_or_corrupted)?;
+        if roots != [mem.get_data_root(), mem.get_system_root()] {
+            return Err(StorageError::Corrupted(
+                "Committed table counts do not match the database trees".to_string(),
+            ));
+        }
+
+        Ok(())
+    }
+
     fn new(
         file: Box<dyn StorageBackend>,
         allow_initialize: bool,
-        page_size: usize,
-        region_size: Option<u64>,
-        cache_size: usize,
-        concurrency_mode: ConcurrencyMode,
-        repair: RepairConfig<'_>,
+        builder: &Builder,
     ) -> Result<Self, DatabaseError> {
-        let RepairConfig {
-            check_integrity: check_integrity_on_open,
-            callback: repair_callback,
-        } = repair;
+        let concurrency_mode = builder.concurrency_mode;
+        let check_integrity_on_open = builder.check_integrity_on_open;
+        let repair_callback = builder.repair_callback.as_ref();
         #[cfg(feature = "logging")]
         let file_path = format!("{file:?}");
         #[cfg(feature = "logging")]
@@ -1715,9 +1892,13 @@ impl Database {
         let (mem, writer_lock) = TransactionalMemory::new(
             file,
             allow_initialize,
-            page_size,
-            region_size,
-            cache_size,
+            builder.page_size,
+            if allow_initialize {
+                builder.region_size
+            } else {
+                None
+            },
+            builder.cache_size,
             false,
             concurrency_mode,
         )?;
@@ -1776,7 +1957,10 @@ impl Database {
         mem.begin_writable()?;
         let next_transaction_id = mem.get_last_committed_transaction_id()?.next();
 
-        let transaction_tracker = Arc::new(TransactionTracker::new(next_transaction_id));
+        let transaction_tracker = Arc::new(TransactionTracker::with_tracking(
+            next_transaction_id,
+            builder.track_snapshots,
+        ));
 
         // Restore the tracker state for any persistent savepoints
         Self::sync_persistent_savepoints(&transaction_tracker, &mem, writer_lock.as_ref())?;
@@ -1864,6 +2048,14 @@ impl Database {
     /// Returns [`TransactionError::WouldBlock`] where [`Self::begin_write`] would wait: while
     /// another write transaction of this database is alive, or, in
     /// [`ConcurrencyMode::MultiWriter`], while another process is in a write transaction.
+    ///
+    /// In [`ConcurrencyMode::MultiWriter`] it also returns [`TransactionError::WouldBlock`] while
+    /// a thread or another process holds the lock on the file's header, which each holds briefly
+    /// to begin a read transaction or to commit. No write transaction need be in progress then,
+    /// and a retry is likely to succeed.
+    ///
+    /// On Windows, in the multi-process modes, the call can still wait for another process that
+    /// is checking one of the file's locks. That wait is brief unless the process is suspended.
     pub fn try_begin_write(&self) -> Result<WriteTransaction, TransactionError> {
         self.mem.check_io_errors()?;
         // In the order begin_write() takes them, and released if the second is not free
@@ -1873,12 +2065,22 @@ impl Database {
             .mem
             .try_lock_writer()?
             .ok_or(TransactionError::WouldBlock)?;
+        // The sync to the file's latest commit is the one wait on the header lock in here
+        let header_hold = if self.mem.concurrency_mode().is_multi_writer() {
+            let guard = self
+                .mem
+                .try_lock_header_exclusive()?
+                .ok_or(TransactionError::WouldBlock)?;
+            Some(HeaderHold::Own(guard))
+        } else {
+            None
+        };
         begin_write_holding(
             &self.transaction_tracker,
             &self.mem,
             slot,
             writer_lock,
-            None,
+            header_hold,
             AllocationPolicy::Default,
         )
     }
@@ -1923,21 +2125,25 @@ fn sync_persistent_savepoints(
 /// holding pages that the file's latest commit does not.
 ///
 /// `writer_lock` proves that the caller holds the writer byte, so that no other process commits
-/// while the header is read and the allocator state loaded from it; `header_lock` is the header
-/// lock the caller already holds, if any.
+/// while the header is read and the allocator state loaded from it; `header_hold` is the header
+/// hold to read it under, if the caller has one, and is released once the header is read unless
+/// it was lent.
 ///
 /// Returns `None` when the handle was already on the file's latest commit. Otherwise returns a
 /// latch that discards the allocator state unless the caller finishes the sync.
 fn sync_to_latest_commit(
     mem: &Arc<TransactionalMemory>,
     writer_lock: &WriterLock,
-    header_lock: Option<&HeaderGuard<'_>>,
+    header_hold: Option<HeaderHold<'_>>,
 ) -> Result<Option<AllocatorStateLatch>> {
     if !mem.concurrency_mode().is_multi_writer() {
         return Ok(None);
     }
     let synced = {
-        let hold = mem.header_hold(header_lock)?;
+        let hold = match header_hold {
+            Some(hold) => hold,
+            None => mem.header_hold(None)?,
+        };
         mem.reload_for_write(writer_lock, &hold)?
     };
     if !synced {
@@ -1983,7 +2189,7 @@ fn begin_write_with_allocation_policy(
         mem,
         slot,
         writer_lock,
-        header_lock,
+        header_lock.map(HeaderHold::Lent),
         allocation_policy,
     )
 }
@@ -1995,10 +2201,10 @@ fn begin_write_holding(
     mem: &Arc<TransactionalMemory>,
     slot: WriteSlot,
     writer_lock: Arc<WriterLock>,
-    header_lock: Option<&HeaderGuard<'_>>,
+    header_hold: Option<HeaderHold<'_>>,
     allocation_policy: AllocationPolicy,
 ) -> Result<WriteTransaction, TransactionError> {
-    let latch = sync_to_latest_commit(mem, &writer_lock, header_lock)?;
+    let latch = sync_to_latest_commit(mem, &writer_lock, header_hold)?;
     // Re-checked after acquiring the write slot: the writer this call blocked on can fail its
     // commit, latching an I/O error and discarding the allocator state. The I/O check comes
     // first so a backend failure is not misreported as corruption
@@ -2209,14 +2415,6 @@ impl RepairSession {
 /// every other process, and every other process excludes it, with
 /// [`DatabaseError::DatabaseAlreadyOpen`](crate::DatabaseError::DatabaseAlreadyOpen) whatever
 /// generation each implements.
-///
-/// A `SingleWriter` or `MultiWriter` handle also excludes a writer running redb before 4.3, which
-/// locks the whole file, and is excluded by one. A read-only handle of redb 4.0 to 4.2 holds that
-/// lock shared, and on Linux, where it is a separate lock from the byte-range locks, is not
-/// excluded by a writer in either mode: it must not be opened on a database such a writer has
-/// open, since it reads a snapshot the writer may reuse. Under the `experimental-api-5` feature
-/// the whole-file lock is not held, and on Linux only an `ExclusiveWriter` writer detects a version
-/// before 4.3.
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
 #[non_exhaustive]
 pub enum ConcurrencyMode {
@@ -2245,10 +2443,29 @@ impl ConcurrencyMode {
     }
 }
 
-// How an open treats a file that needs a repair, or is asked for one
-struct RepairConfig<'a> {
-    check_integrity: bool,
-    callback: &'a (dyn Fn(&mut RepairSession) + 'static),
+/// How thoroughly [`Database::compact()`] compacts the database file
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+#[non_exhaustive]
+pub enum CompactionMode {
+    /// Balances how much the file shrinks against insert performance after the compaction. Moves
+    /// pages towards the start of the file, and truncates the free space this leaves at its end,
+    /// but keeps the contents of each page: the free space inside partially filled pages is left
+    /// for later inserts to fill, without splitting pages. The default.
+    #[default]
+    Balanced,
+    /// Run one two-phase commit that trims the free tail without packing or
+    /// relocating user data. Uses the same exclusive checks as full compaction.
+    /// Interior holes remain available for reuse. Like any durable commit this
+    /// can process a backlog of pending frees, publish non-durable writes and
+    /// require space for metadata. No minimum reduction is guaranteed.
+    Trim,
+    /// Also packs the entries of partially filled pages into fewer pages.
+    ///
+    /// Slower than [`CompactionMode::Balanced`], since the entries of those pages are copied. It
+    /// rewrites a bounded number of pages per commit, so neither the memory it uses nor how far it
+    /// may temporarily grow the file depends on the size of the database. The pages it rewrites
+    /// are left full, so inserts into a table are slower until its pages have split.
+    Maximum,
 }
 
 /// Configuration builder of a redb [Database].
@@ -2258,6 +2475,7 @@ pub struct Builder {
     cache_size: usize,
     concurrency_mode: ConcurrencyMode,
     check_integrity_on_open: bool,
+    track_snapshots: bool,
     repair_callback: Box<dyn Fn(&mut RepairSession)>,
 }
 
@@ -2278,6 +2496,7 @@ impl Builder {
             concurrency_mode: ConcurrencyMode::ExclusiveWriter,
             cache_size: 1024 * 1024 * 1024,
             check_integrity_on_open: false,
+            track_snapshots: false,
             repair_callback: Box::new(|_| {}),
         }
     }
@@ -2311,6 +2530,16 @@ impl Builder {
         self
     }
 
+    /// Collect individual reader and savepoint records for
+    /// [`ReadableDatabase::snapshot_diagnostics`]. Off by default.
+    ///
+    /// Adds one in-memory record per live snapshot registration and records
+    /// its creation time and thread when supported. Does not change retention.
+    pub fn set_snapshot_tracking(&mut self, enabled: bool) -> &mut Self {
+        self.track_snapshots = enabled;
+        self
+    }
+
     /// Set the amount of memory (in bytes) used for caching data
     pub fn set_cache_size(&mut self, bytes: usize) -> &mut Self {
         self.cache_size = bytes;
@@ -2330,7 +2559,15 @@ impl Builder {
     /// rebuilt. A file altered since redb last wrote it fails to open with
     /// [`StorageError::Corrupted`] instead of being trusted, where a plain open may panic.
     ///
-    /// The check reads the whole file and commits, so it does not apply to read-only opens.
+    /// A read-only open runs the same verification, but cannot repair: it does not write to the
+    /// file, and fails with [`StorageError::Corrupted`] if the file does not pass. It refuses a
+    /// file that was not shut down cleanly, as it does without the check.
+    ///
+    /// Beside a writer in another process (see [`Self::set_concurrency_mode`]), a read-only open
+    /// verifies only the checksums of the tables in the latest commit. It does not check the
+    /// commits that the writer makes afterwards.
+    ///
+    /// The check reads the whole file, so it slows the open of a large database.
     ///
     /// Defaults to `false`.
     pub fn set_check_integrity_on_open(&mut self, enabled: bool) -> &mut Self {
@@ -2349,7 +2586,7 @@ impl Builder {
     /// * if the file does not exist, or is an empty file, a new database will be initialized in it
     /// * if the file is a valid redb database, it will be opened
     /// * otherwise this function will return an error
-    #[cfg(not(redb_no_std))]
+    #[cfg(feature = "std")]
     pub fn create(&self, path: impl AsRef<Path>) -> Result<Database, DatabaseError> {
         let file = OpenOptions::new()
             .read(true)
@@ -2358,37 +2595,15 @@ impl Builder {
             .truncate(false)
             .open(path)?;
 
-        Database::new(
-            Box::new(FileBackend::from_file(file)),
-            true,
-            self.page_size,
-            self.region_size,
-            self.cache_size,
-            self.concurrency_mode,
-            RepairConfig {
-                check_integrity: self.check_integrity_on_open,
-                callback: &self.repair_callback,
-            },
-        )
+        Database::new(Box::new(FileBackend::from_file(file)), true, self)
     }
 
     /// Opens an existing redb database.
-    #[cfg(not(redb_no_std))]
+    #[cfg(feature = "std")]
     pub fn open(&self, path: impl AsRef<Path>) -> Result<Database, DatabaseError> {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
 
-        Database::new(
-            Box::new(FileBackend::from_file(file)),
-            false,
-            self.page_size,
-            None,
-            self.cache_size,
-            self.concurrency_mode,
-            RepairConfig {
-                check_integrity: self.check_integrity_on_open,
-                callback: &self.repair_callback,
-            },
-        )
+        Database::new(Box::new(FileBackend::from_file(file)), false, self)
     }
 
     /// Opens an existing redb database.
@@ -2400,7 +2615,10 @@ impl Builder {
     /// Only an `ExclusiveWriter` writer is refused: in the other modes, a reader opened in the
     /// writer's mode shares the file with it and picks up its commits. See
     /// [`Self::set_concurrency_mode`].
-    #[cfg(not(redb_no_std))]
+    ///
+    /// The file is trusted unless [`Self::set_check_integrity_on_open`] is set. See
+    /// [`ReadOnlyDatabase::open`].
+    #[cfg(feature = "std")]
     pub fn open_read_only(
         &self,
         path: impl AsRef<Path>,
@@ -2417,36 +2635,7 @@ impl Builder {
         &self,
         backend: impl StorageBackend,
     ) -> Result<ReadOnlyDatabase, DatabaseError> {
-        ReadOnlyDatabase::new(
-            Box::new(backend),
-            self.page_size,
-            None,
-            self.cache_size,
-            self.concurrency_mode,
-        )
-    }
-
-    /// Open an existing or create a new database in the given `file`.
-    ///
-    /// The file must be empty or contain a valid database.
-    #[cfg(all(not(redb_no_std), not(feature = "experimental-api-5")))]
-    #[deprecated(
-        since = "4.5.0",
-        note = "use `create_with_backend(FileBackend::new(file)?)` instead"
-    )]
-    pub fn create_file(&self, file: File) -> Result<Database, DatabaseError> {
-        Database::new(
-            Box::new(FileBackend::from_file(file)),
-            true,
-            self.page_size,
-            self.region_size,
-            self.cache_size,
-            self.concurrency_mode,
-            RepairConfig {
-                check_integrity: self.check_integrity_on_open,
-                callback: &self.repair_callback,
-            },
-        )
+        ReadOnlyDatabase::new(Box::new(backend), self)
     }
 
     /// Open an existing or create a new database with the given backend.
@@ -2454,18 +2643,7 @@ impl Builder {
         &self,
         backend: impl StorageBackend,
     ) -> Result<Database, DatabaseError> {
-        Database::new(
-            Box::new(backend),
-            true,
-            self.page_size,
-            self.region_size,
-            self.cache_size,
-            self.concurrency_mode,
-            RepairConfig {
-                check_integrity: self.check_integrity_on_open,
-                callback: &self.repair_callback,
-            },
-        )
+        Database::new(Box::new(backend), true, self)
     }
 }
 
@@ -2477,8 +2655,8 @@ impl core::fmt::Debug for Database {
 
 #[cfg(test)]
 mod test {
+    use crate::BackendError;
     use crate::backends::FileBackend;
-    use crate::db::BackendIoError;
     use crate::{
         CommitError, Database, DatabaseError, Durability, ReadableTable, StorageBackend,
         StorageError, TableDefinition, TransactionError,
@@ -2511,9 +2689,13 @@ mod test {
         }
 
         fn decrement_countdown(&self) -> Result<(), std::io::Error> {
+            #[allow(
+                deprecated,
+                reason = "Rust 1.90 and the pinned WASI nightly predate try_update"
+            )]
             if self
                 .countdown
-                .try_update(Ordering::SeqCst, Ordering::SeqCst, |x| {
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |x| {
                     if x > 0 { Some(x - 1) } else { None }
                 })
                 .is_err()
@@ -2526,25 +2708,25 @@ mod test {
     }
 
     impl StorageBackend for FailingBackend {
-        fn len(&self) -> Result<u64, BackendIoError> {
+        fn len(&self) -> Result<u64, BackendError> {
             self.inner.len()
         }
 
-        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendIoError> {
+        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
             self.check_countdown()?;
             self.inner.read(offset, out)
         }
 
-        fn set_len(&self, len: u64) -> Result<(), BackendIoError> {
+        fn set_len(&self, len: u64) -> Result<(), BackendError> {
             self.inner.set_len(len)
         }
 
-        fn sync_data(&self) -> Result<(), BackendIoError> {
+        fn sync_data(&self) -> Result<(), BackendError> {
             self.check_countdown()?;
             self.inner.sync_data()
         }
 
-        fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendIoError> {
+        fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
             self.decrement_countdown()?;
             self.inner.write(offset, data)
         }
@@ -2987,7 +3169,7 @@ mod test {
         }
         txn.commit().unwrap();
 
-        assert!(db.compact().unwrap());
+        assert!(db.compact(super::CompactionMode::Balanced).unwrap());
         let file_size = tmpfile.as_file().metadata().unwrap().len();
         assert!(file_size < 2 * region_size, "{file_size}");
     }
@@ -3550,7 +3732,7 @@ mod writer_byte_test {
         let mut db = create(tmpfile.path(), ConcurrencyMode::MultiWriter);
         commit_one(&db);
 
-        db.compact().unwrap();
+        db.compact(super::CompactionMode::Balanced).unwrap();
         assert!(
             Database::get_allocator_state_table(&db.mem)
                 .unwrap()
@@ -3635,7 +3817,6 @@ mod writer_byte_test {
 mod consistent_byte_test {
     use super::{CONSISTENT_BYTE, ConcurrencyMode, Database, byte_range};
     use crate::backends::FileBackend;
-    use crate::db::BackendIoError;
     use crate::tree_store::file_backend::range_lock::RangeLock;
     use crate::{BackendError, StorageBackend, TableDefinition};
     use std::fs::{File, OpenOptions};
@@ -3680,25 +3861,25 @@ mod consistent_byte_test {
     }
 
     impl StorageBackend for CrashBackend {
-        fn len(&self) -> Result<u64, BackendIoError> {
+        fn len(&self) -> Result<u64, BackendError> {
             self.inner.len()
         }
-        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendIoError> {
+        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
             self.inner.read(offset, out)
         }
-        fn set_len(&self, len: u64) -> Result<(), BackendIoError> {
+        fn set_len(&self, len: u64) -> Result<(), BackendError> {
             if self.dead.load(Ordering::SeqCst) {
                 return Ok(());
             }
             self.inner.set_len(len)
         }
-        fn sync_data(&self) -> Result<(), BackendIoError> {
+        fn sync_data(&self) -> Result<(), BackendError> {
             if self.dead.load(Ordering::SeqCst) {
                 return Ok(());
             }
             self.inner.sync_data()
         }
-        fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendIoError> {
+        fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
             if self.dead.load(Ordering::SeqCst) {
                 return Ok(());
             }
@@ -3789,22 +3970,22 @@ mod consistent_byte_test {
     }
 
     impl StorageBackend for ReaderAtConsistentByte {
-        fn len(&self) -> Result<u64, BackendIoError> {
+        fn len(&self) -> Result<u64, BackendError> {
             self.inner.len()
         }
-        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendIoError> {
+        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
             self.inner.read(offset, out)
         }
-        fn set_len(&self, len: u64) -> Result<(), BackendIoError> {
+        fn set_len(&self, len: u64) -> Result<(), BackendError> {
             self.inner.set_len(len)
         }
-        fn sync_data(&self) -> Result<(), BackendIoError> {
+        fn sync_data(&self) -> Result<(), BackendError> {
             self.inner.sync_data()
         }
-        fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendIoError> {
+        fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
             self.inner.write(offset, data)
         }
-        fn close(&self) -> Result<(), BackendIoError> {
+        fn close(&self) -> Result<(), BackendError> {
             self.inner.close()
         }
         fn try_lock_range(&self, start: Bound<u64>, end: Bound<u64>) -> Result<bool, BackendError> {
@@ -3876,10 +4057,8 @@ mod consistent_byte_test {
 #[cfg(all(test, any(target_os = "linux", target_vendor = "apple", windows)))]
 mod unflushed_primary_test {
     use super::{ConcurrencyMode, Database, ReadOnlyDatabase, ReadableDatabase};
-    #[cfg(feature = "experimental-api-5")]
     use crate::ReadableTable;
     use crate::backends::FileBackend;
-    use crate::db::BackendIoError;
     use crate::tree_store::page_store::header::is_primary_unflushed;
     use crate::{BackendError, StorageBackend, TableDefinition, TableError};
     use std::fmt::{self, Debug, Formatter};
@@ -3973,21 +4152,21 @@ mod unflushed_primary_test {
     }
 
     impl StorageBackend for Observed {
-        fn len(&self) -> Result<u64, BackendIoError> {
+        fn len(&self) -> Result<u64, BackendError> {
             self.inner.len()
         }
-        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendIoError> {
+        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
             self.inner.read(offset, out)
         }
-        fn set_len(&self, len: u64) -> Result<(), BackendIoError> {
+        fn set_len(&self, len: u64) -> Result<(), BackendError> {
             self.inner.set_len(len)
         }
-        fn sync_data(&self) -> Result<(), BackendIoError> {
+        fn sync_data(&self) -> Result<(), BackendError> {
             (self.at_flush)(&self.inner)?;
             self.events.lock().unwrap().push(Event::Flush);
             self.inner.sync_data()
         }
-        fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendIoError> {
+        fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
             if offset == 0 {
                 self.events
                     .lock()
@@ -3996,7 +4175,7 @@ mod unflushed_primary_test {
             }
             self.inner.write(offset, data)
         }
-        fn close(&self) -> Result<(), BackendIoError> {
+        fn close(&self) -> Result<(), BackendError> {
             self.inner.close()
         }
         fn try_lock_range(&self, start: Bound<u64>, end: Bound<u64>) -> Result<bool, BackendError> {
@@ -4400,7 +4579,6 @@ mod active_transaction_test {
     #[test]
     fn read_only_snapshot_survives_new_read_before_construction() {
         use super::{ReadTransaction, TransactionGuard};
-        #[cfg(feature = "experimental-api-5")]
         use crate::ReadableTable;
 
         for mode in [ConcurrencyMode::SingleWriter, ConcurrencyMode::MultiWriter] {
@@ -5111,5 +5289,413 @@ mod active_transaction_test {
         drop(writer_lock);
         assert!(probe.try_lock_range(byte_range(WRITER_BYTE)).unwrap());
         probe.unlock_range(byte_range(WRITER_BYTE)).unwrap();
+    }
+
+    /// A try that finds the header lock held, as it is while a peer registers a read, neither
+    /// waits for it nor keeps the writer byte
+    #[test]
+    fn try_begin_write_does_not_wait_for_the_header_lock() {
+        let tmpfile = crate::create_tempfile();
+        let db = create(tmpfile.path(), ConcurrencyMode::MultiWriter);
+        let probe = probe(tmpfile.path());
+
+        probe.lock_shared_range(HEADER_LOCK).unwrap();
+        let (tried, wait_for_try) = std::sync::mpsc::channel();
+        let trying = std::thread::spawn(move || {
+            let would_block = matches!(
+                db.try_begin_write(),
+                Err(crate::TransactionError::WouldBlock)
+            );
+            tried.send(would_block).unwrap();
+            db
+        });
+        let would_block = wait_for_try.recv_timeout(std::time::Duration::from_secs(10));
+        let writer_byte_free = probe.try_lock_range(byte_range(WRITER_BYTE)).unwrap();
+        // Released before asserting, so that a regression does not leave the test hung
+        if writer_byte_free {
+            probe.unlock_range(byte_range(WRITER_BYTE)).unwrap();
+        }
+        probe.unlock_range(HEADER_LOCK).unwrap();
+        let db = trying.join().unwrap();
+        assert_eq!(would_block, Ok(true));
+        assert!(writer_byte_free);
+
+        // The same from this process, whose threads the in-process half excludes
+        let header_lock = db.mem.lock_header_shared().unwrap();
+        assert!(matches!(
+            db.try_begin_write(),
+            Err(crate::TransactionError::WouldBlock)
+        ));
+        drop(header_lock);
+
+        db.try_begin_write().unwrap().abort().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod compaction_test {
+    use super::{CompactionMode, Database};
+    use crate::{ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
+    use alloc::vec;
+
+    const SMALL: TableDefinition<u64, &[u8]> = TableDefinition::new("small");
+    const LARGE: TableDefinition<u64, &[u8]> = TableDefinition::new("large");
+
+    // More large values than a pass considers, above the small pages that are in their way: a
+    // pass has to look past the pages that cannot move
+    #[test]
+    fn large_pages_do_not_hide_the_small_pages_below_them() {
+        const SMALL_ROWS: u64 = 400;
+        const LARGE_VALUES: u64 = 100;
+
+        // A leaf holds one of the small values, and a large one takes a block of four pages
+        let small_value = vec![7u8; 3_000];
+        let large_value = vec![9u8; 10_000];
+
+        let tmpfile = crate::create_tempfile();
+        let mut db = Database::create(tmpfile.path()).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut small = txn.open_table(SMALL).unwrap();
+            for key in 0..SMALL_ROWS {
+                small.insert(&key, small_value.as_slice()).unwrap();
+            }
+        }
+        txn.commit().unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut large = txn.open_table(LARGE).unwrap();
+            for key in 0..LARGE_VALUES {
+                large.insert(&key, large_value.as_slice()).unwrap();
+            }
+        }
+        txn.commit().unwrap();
+        // Leaves a small page in most blocks of four
+        let txn = db.begin_write().unwrap();
+        {
+            let mut small = txn.open_table(SMALL).unwrap();
+            for key in (0..SMALL_ROWS).filter(|key| key % 4 != 0) {
+                small.remove(&key).unwrap();
+            }
+        }
+        txn.commit().unwrap();
+
+        assert!(db.compact(CompactionMode::Balanced).unwrap());
+        assert!(!db.compact(CompactionMode::Balanced).unwrap());
+
+        let txn = db.begin_write().unwrap();
+        let stats = txn.stats().unwrap();
+        txn.abort().unwrap();
+        let page_size = stats.page_size() as u64;
+        let allocated = stats.allocated_pages() * page_size;
+        let file_size = tmpfile.as_file().metadata().unwrap().len();
+        // What is left free is less than the pages of one large value, and the file's header
+        assert!(
+            file_size <= allocated + 5 * page_size,
+            "{file_size} byte file for {allocated} allocated bytes"
+        );
+
+        let txn = db.begin_read().unwrap();
+        let small = txn.open_table(SMALL).unwrap();
+        assert_eq!(small.len().unwrap(), SMALL_ROWS / 4);
+        for row in small.iter().unwrap() {
+            assert_eq!(row.unwrap().1.value(), small_value.as_slice());
+        }
+        let large = txn.open_table(LARGE).unwrap();
+        assert_eq!(large.len().unwrap(), LARGE_VALUES);
+        for row in large.iter().unwrap() {
+            assert_eq!(row.unwrap().1.value(), large_value.as_slice());
+        }
+    }
+}
+
+#[cfg(test)]
+mod maximum_compaction_test {
+    use super::{CompactionMode, Database};
+    use crate::tree_store::{TreeShape, check_tree};
+    use crate::{
+        MultimapTableDefinition, ReadableDatabase, ReadableMultimapTable, ReadableTable,
+        TableDefinition,
+    };
+    use alloc::collections::{BTreeMap, BTreeSet};
+    use alloc::sync::Arc;
+    use alloc::vec::Vec;
+
+    const BYTES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("bytes");
+    const FIXED: TableDefinition<u64, u64> = TableDefinition::new("fixed");
+    const MULTI: MultimapTableDefinition<u64, &[u8]> = MultimapTableDefinition::new("multi");
+
+    struct XorShift(u64);
+
+    impl XorShift {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn below(&mut self, bound: u64) -> usize {
+            usize::try_from(self.next() % bound).unwrap()
+        }
+
+        fn bytes(&mut self, len: usize) -> Vec<u8> {
+            (0..len).map(|_| self.next().to_le_bytes()[0]).collect()
+        }
+    }
+
+    // Checks the tree of every table, and each multimap subtree, and adds up what they are made of
+    fn check_trees(db: &Database) -> TreeShape {
+        use crate::tree_store::{
+            DynamicCollection, DynamicCollectionType, InternalTableDefinition, PageHint,
+            PageResolver, TableTree, TableType,
+        };
+        use crate::types::{Key, Value};
+
+        let resolver = PageResolver::new(db.mem.clone());
+        let tables = TableTree::new(
+            db.mem.get_data_root(),
+            PageHint::None,
+            Arc::new(super::TransactionGuard::untracked()),
+            resolver.clone(),
+        )
+        .unwrap();
+        let mut shape = TreeShape::default();
+        for (name, compare) in [
+            ("bytes", <&[u8] as Key>::compare as fn(&[u8], &[u8]) -> _),
+            ("fixed", <u64 as Key>::compare),
+        ] {
+            let Some(InternalTableDefinition::Normal {
+                table_root: Some(root),
+                fixed_key_size,
+                fixed_value_size,
+                ..
+            }) = tables.get_table_untyped(name, TableType::Normal).unwrap()
+            else {
+                continue;
+            };
+            check_tree(
+                &resolver,
+                root.root,
+                fixed_key_size,
+                fixed_value_size,
+                compare,
+                &mut |_| {},
+                &mut shape,
+            );
+        }
+        if let Some(InternalTableDefinition::Multimap {
+            table_root: Some(root),
+            fixed_key_size,
+            fixed_value_size,
+            ..
+        }) = tables
+            .get_table_untyped("multi", TableType::Multimap)
+            .unwrap()
+        {
+            let mut subtrees = alloc::vec![];
+            check_tree(
+                &resolver,
+                root.root,
+                fixed_key_size,
+                DynamicCollection::<&[u8]>::fixed_width_with(fixed_value_size),
+                <u64 as Key>::compare,
+                &mut |value| {
+                    let collection = DynamicCollection::<&[u8]>::new(value);
+                    if matches!(
+                        collection.collection_type(),
+                        DynamicCollectionType::SubtreeV2
+                    ) {
+                        subtrees.push(collection.as_subtree().root);
+                    }
+                },
+                &mut shape,
+            );
+            for subtree in subtrees {
+                check_tree(
+                    &resolver,
+                    subtree,
+                    fixed_value_size,
+                    <() as Value>::fixed_width(),
+                    <&[u8] as Key>::compare,
+                    &mut |_| {},
+                    &mut shape,
+                );
+            }
+        }
+        shape
+    }
+
+    fn check(
+        db: &Database,
+        bytes: &BTreeMap<Vec<u8>, Vec<u8>>,
+        fixed: &BTreeMap<u64, u64>,
+        multi: &BTreeMap<u64, BTreeSet<Vec<u8>>>,
+    ) {
+        let txn = db.begin_read().unwrap();
+        // Lookups descend by the branch keys, which iteration does not
+        let table = txn.open_table(BYTES).unwrap();
+        for (key, value) in bytes {
+            assert_eq!(table.get(key.as_slice()).unwrap().unwrap().value(), value);
+        }
+        let table = txn.open_table(FIXED).unwrap();
+        for (key, value) in fixed {
+            assert_eq!(table.get(key).unwrap().unwrap().value(), *value);
+        }
+        let table = txn.open_multimap_table(MULTI).unwrap();
+        for (key, values) in multi {
+            let stored: BTreeSet<Vec<u8>> = table
+                .get(key)
+                .unwrap()
+                .map(|value| value.unwrap().value().to_vec())
+                .collect();
+            assert_eq!(&stored, values);
+        }
+
+        let table = txn.open_table(BYTES).unwrap();
+        let stored: Vec<(Vec<u8>, Vec<u8>)> = table
+            .iter()
+            .unwrap()
+            .map(|entry| {
+                let (key, value) = entry.unwrap();
+                (key.value().to_vec(), value.value().to_vec())
+            })
+            .collect();
+        assert!(
+            stored
+                .into_iter()
+                .eq(bytes.iter().map(|(k, v)| (k.clone(), v.clone())))
+        );
+
+        let table = txn.open_table(FIXED).unwrap();
+        let stored: Vec<(u64, u64)> = table
+            .iter()
+            .unwrap()
+            .map(|entry| {
+                let (key, value) = entry.unwrap();
+                (key.value(), value.value())
+            })
+            .collect();
+        assert!(stored.into_iter().eq(fixed.iter().map(|(k, v)| (*k, *v))));
+
+        let table = txn.open_multimap_table(MULTI).unwrap();
+        let mut stored: BTreeMap<u64, BTreeSet<Vec<u8>>> = BTreeMap::new();
+        for entry in table.iter().unwrap() {
+            let (key, values) = entry.unwrap();
+            for value in values {
+                stored
+                    .entry(key.value())
+                    .or_default()
+                    .insert(value.unwrap().value().to_vec());
+            }
+        }
+        assert_eq!(&stored, multi);
+    }
+
+    // Small pages make deep trees, keys too large to share a branch page, and many values of a
+    // page or more
+    #[test]
+    fn random_workloads_with_small_pages() {
+        for seed in 1..=6 {
+            let tmpfile = crate::create_tempfile();
+            let mut db = Database::builder()
+                .set_page_size(512)
+                .create(tmpfile.path())
+                .unwrap();
+            let mut rng = XorShift(seed);
+            let mut bytes: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+            let mut fixed: BTreeMap<u64, u64> = BTreeMap::new();
+            let mut multi: BTreeMap<u64, BTreeSet<Vec<u8>>> = BTreeMap::new();
+
+            for round in 0..5 {
+                let txn = db.begin_write().unwrap();
+                {
+                    let mut table = txn.open_table(BYTES).unwrap();
+                    for _ in 0..rng.below(2_000) {
+                        let key_len = if rng.below(50) == 0 {
+                            200 + rng.below(400)
+                        } else {
+                            1 + rng.below(40)
+                        };
+                        let key = rng.bytes(key_len);
+                        let value_len = if rng.below(20) == 0 {
+                            rng.below(2_000)
+                        } else {
+                            rng.below(80)
+                        };
+                        let value = rng.bytes(value_len);
+                        table.insert(key.as_slice(), value.as_slice()).unwrap();
+                        bytes.insert(key, value);
+                    }
+                    // Every few rounds, removes nearly everything
+                    let keep = if round % 3 == 2 { 20 } else { 2 + rng.below(4) };
+                    let keys: Vec<Vec<u8>> = bytes.keys().cloned().collect();
+                    for key in keys {
+                        if rng.below(keep as u64) != 0 {
+                            table.remove(key.as_slice()).unwrap();
+                            bytes.remove(&key);
+                        }
+                    }
+                }
+                {
+                    let mut table = txn.open_table(FIXED).unwrap();
+                    for _ in 0..rng.below(5_000) {
+                        let key = rng.next();
+                        let value = rng.next();
+                        table.insert(key, value).unwrap();
+                        fixed.insert(key, value);
+                    }
+                    let keys: Vec<u64> = fixed.keys().copied().collect();
+                    for key in keys {
+                        if rng.below(3) == 0 {
+                            table.remove(key).unwrap();
+                            fixed.remove(&key);
+                        }
+                    }
+                }
+                {
+                    let mut table = txn.open_multimap_table(MULTI).unwrap();
+                    for _ in 0..rng.below(100) {
+                        let key = rng.next() % 64;
+                        let count = if rng.below(4) == 0 {
+                            rng.below(300)
+                        } else {
+                            rng.below(5)
+                        };
+                        for _ in 0..count {
+                            let value_len = 1 + rng.below(30);
+                            let value = rng.bytes(value_len);
+                            table.insert(key, value.as_slice()).unwrap();
+                            multi.entry(key).or_default().insert(value);
+                        }
+                    }
+                    for (key, values) in &mut multi {
+                        let removed: Vec<Vec<u8>> = values
+                            .iter()
+                            .filter(|_| rng.below(3) == 0)
+                            .cloned()
+                            .collect();
+                        for value in removed {
+                            assert!(table.remove(*key, value.as_slice()).unwrap());
+                            values.remove(&value);
+                        }
+                    }
+                    multi.retain(|_, values| !values.is_empty());
+                }
+                txn.commit().unwrap();
+
+                let before = check_trees(&db);
+                db.compact(CompactionMode::Maximum).unwrap();
+                let after = check_trees(&db);
+                // Packing grows no branch past a page of order 2, and no table at all
+                assert!(after.largest_branch <= before.largest_branch.max(512 << 2));
+                assert!(after.bytes <= before.bytes);
+                check(&db, &bytes, &fixed, &multi);
+                assert!(db.check_integrity().unwrap(), "seed {seed} round {round}");
+                assert!(!db.compact(CompactionMode::Maximum).unwrap());
+            }
+        }
     }
 }

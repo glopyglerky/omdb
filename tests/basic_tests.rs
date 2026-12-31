@@ -4,71 +4,20 @@ use redb::CommitError;
 use redb::DatabaseError;
 use redb::backends::{FileBackend, InMemoryBackend};
 use redb::{
-    Database, Key, MultimapTableDefinition, MultimapTableHandle, OwnedRange, ReadOnlyDatabase,
-    ReadableDatabase, ReadableTable, ReadableTableMetadata, StorageBackend, StorageError,
-    TableDefinition, TableError, TableHandle, TransactionError, TypeName, Value, WriteTransaction,
+    BackendError, Database, Key, MultimapTableDefinition, MultimapTableHandle, OwnedRange,
+    ReadOnlyDatabase, ReadableDatabase, ReadableTable, ReadableTableMetadata, StorageBackend,
+    StorageError, TableDefinition, TableError, TableHandle, TransactionError, TypeName, Value,
+    WriteTransaction,
 };
 use std::cmp::Ordering;
 use std::num::{NonZeroI32, NonZeroU32, NonZeroU64};
-#[cfg(feature = "experimental-api-5")]
 use std::ops::Bound;
 #[cfg(not(target_os = "wasi"))]
 use std::sync;
 
-// The error type of StorageBackend's I/O methods
-#[cfg(feature = "experimental-api-5")]
-type BackendIoError = redb::BackendError;
-#[cfg(not(feature = "experimental-api-5"))]
-type BackendIoError = std::io::Error;
-
 const SLICE_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("slice");
 const STR_TABLE: TableDefinition<&str, &str> = TableDefinition::new("x");
 const U64_TABLE: TableDefinition<u64, u64> = TableDefinition::new("u64");
-
-// Bridges the range signature change made by the experimental-api-5 feature, so that these tests
-// cover both configurations. The 5.0 signature infers the key type from the range itself, and an
-// unbounded range has none to infer, so today's signature needs it named.
-macro_rules! range_all {
-    ($table:expr, $key:ty) => {{
-        #[cfg(feature = "experimental-api-5")]
-        let range = $table.range(..);
-        #[cfg(not(feature = "experimental-api-5"))]
-        let range = $table.range::<$key>(..);
-        range
-    }};
-}
-
-macro_rules! range_owned_all {
-    ($table:expr, $key:ty) => {{
-        #[cfg(feature = "experimental-api-5")]
-        let range = $table.range_owned(..);
-        #[cfg(not(feature = "experimental-api-5"))]
-        let range = $table.range_owned::<$key>(..);
-        range
-    }};
-}
-
-// Likewise for extract_if(), which takes a range under experimental-api-5, where it also replaces
-// extract_from_if()
-macro_rules! extract_all_if {
-    ($table:expr, $predicate:expr) => {{
-        #[cfg(feature = "experimental-api-5")]
-        let extracted = $table.extract_if(.., $predicate);
-        #[cfg(not(feature = "experimental-api-5"))]
-        let extracted = $table.extract_if($predicate);
-        extracted
-    }};
-}
-
-macro_rules! extract_range_if {
-    ($table:expr, $range:expr, $predicate:expr) => {{
-        #[cfg(feature = "experimental-api-5")]
-        let extracted = $table.extract_if($range, $predicate);
-        #[cfg(not(feature = "experimental-api-5"))]
-        let extracted = $table.extract_from_if($range, $predicate);
-        extracted
-    }};
-}
 
 fn create_tempfile() -> tempfile::NamedTempFile {
     if cfg!(target_os = "wasi") {
@@ -78,14 +27,8 @@ fn create_tempfile() -> tempfile::NamedTempFile {
     }
 }
 
-#[cfg(feature = "experimental-api-5")]
 fn file_backend(file: std::fs::File) -> FileBackend {
     FileBackend::new(file)
-}
-
-#[cfg(not(feature = "experimental-api-5"))]
-fn file_backend(file: std::fs::File) -> FileBackend {
-    FileBackend::new(file).unwrap()
 }
 
 #[test]
@@ -620,12 +563,12 @@ fn extract_if() {
             table.insert(&i, &i).unwrap();
         }
         // Test retain uncommitted data
-        let mut extracted = extract_all_if!(table, |k, _| k >= 5).unwrap();
+        let mut extracted = table.extract_if(.., |k, _| k >= 5).unwrap();
         assert_eq!(extracted.next().unwrap().unwrap().0.value(), 5);
         extracted.close().unwrap();
         assert_eq!(table.len().unwrap(), 9);
 
-        let mut extracted = extract_range_if!(table, 5.., |k, _| k < 8).unwrap();
+        let mut extracted = table.extract_if(5.., |k, _| k < 8).unwrap();
         assert_eq!(extracted.next().unwrap().unwrap().0.value(), 6);
         assert_eq!(extracted.next().unwrap().unwrap().0.value(), 7);
         assert!(extracted.next().is_none());
@@ -643,7 +586,7 @@ fn extract_if() {
     {
         let mut table = write_txn.open_table(U64_TABLE).unwrap();
         assert_eq!(table.len().unwrap(), 10);
-        let mut extracted = extract_all_if!(table, |_, _| true).unwrap();
+        let mut extracted = table.extract_if(.., |_, _| true).unwrap();
         assert_eq!(extracted.next().unwrap().unwrap().1.value(), 0);
         drop(extracted);
         assert_eq!(table.len().unwrap(), 9);
@@ -654,8 +597,8 @@ fn extract_if() {
     {
         let mut table = write_txn.open_table(U64_TABLE).unwrap();
         assert_eq!(table.len().unwrap(), 10);
-        for _ in extract_all_if!(table, |x, _| x % 2 != 0).unwrap() {}
-        extract_all_if!(table, |_, _| true).unwrap().next_back();
+        for _ in table.extract_if(.., |x, _| x % 2 != 0).unwrap() {}
+        table.extract_if(.., |_, _| true).unwrap().next_back();
     }
     write_txn.commit().unwrap();
 
@@ -685,11 +628,12 @@ fn extract_if_predicate_panic_poisons_transaction() {
         }
 
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut extracted = extract_all_if!(table, |key, _| {
-                assert_ne!(key, 2);
-                key == 0
-            })
-            .unwrap();
+            let mut extracted = table
+                .extract_if(.., |key, _| {
+                    assert_ne!(key, 2);
+                    key == 0
+                })
+                .unwrap();
             assert_eq!(extracted.next().unwrap().unwrap().0.value(), 0);
             let _ = extracted.next();
         }));
@@ -714,7 +658,7 @@ fn extract_if_caller_panic_does_not_poison_transaction() {
         }
 
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut extracted = extract_all_if!(table, |key, _| key == 0).unwrap();
+            let mut extracted = table.extract_if(.., |key, _| key == 0).unwrap();
             assert_eq!(extracted.next().unwrap().unwrap().0.value(), 0);
             panic!("caller panic");
         }));
@@ -736,11 +680,12 @@ fn extract_if_is_lazy_until_read() {
 
         let mut predicate_calls = 0;
         drop(
-            extract_all_if!(table, |_, _| {
-                predicate_calls += 1;
-                true
-            })
-            .unwrap(),
+            table
+                .extract_if(.., |_, _| {
+                    predicate_calls += 1;
+                    true
+                })
+                .unwrap(),
         );
         assert_eq!(predicate_calls, 0);
         assert_eq!(table.len().unwrap(), 10);
@@ -759,7 +704,7 @@ fn extract_if_mixed_direction_removes_only_yielded_entries() {
             table.insert(&i, &i).unwrap();
         }
 
-        let mut extracted = extract_all_if!(table, |key, _| key % 2 == 0).unwrap();
+        let mut extracted = table.extract_if(.., |key, _| key % 2 == 0).unwrap();
         assert_eq!(extracted.next().unwrap().unwrap().0.value(), 0);
         assert_eq!(extracted.next_back().unwrap().unwrap().0.value(), 8);
         drop(extracted);
@@ -785,7 +730,7 @@ fn extract_from_if_mixed_direction_early_drop_range() {
             table.insert(&i, &i).unwrap();
         }
 
-        let mut extracted = extract_range_if!(table, 200..800, |key, _| key % 5 == 0).unwrap();
+        let mut extracted = table.extract_if(200..800, |key, _| key % 5 == 0).unwrap();
         assert_eq!(extracted.next().unwrap().unwrap().0.value(), 200);
         assert_eq!(extracted.next_back().unwrap().unwrap().0.value(), 795);
         drop(extracted);
@@ -816,7 +761,7 @@ fn extract_from_if_next_back_large_range() {
             .filter(|key| key % 7 == 0)
             .rev()
             .collect::<Vec<_>>();
-        let mut extracted = extract_range_if!(table, n / 2.., |key, _| key % 7 == 0).unwrap();
+        let mut extracted = table.extract_if(n / 2.., |key, _| key % 7 == 0).unwrap();
         let mut removed = vec![];
         while let Some(entry) = extracted.next_back() {
             removed.push(entry.unwrap().0.value());
@@ -843,7 +788,7 @@ fn extract_if_returned_guards_survive_finalize() {
             table.insert(&i, &(i * 10)).unwrap();
         }
 
-        let mut extracted = extract_all_if!(table, |key, _| key == 4).unwrap();
+        let mut extracted = table.extract_if(.., |key, _| key == 4).unwrap();
         let (key, value) = extracted.next().unwrap().unwrap();
         assert!(extracted.next().is_none());
         assert_eq!(key.value(), 4);
@@ -858,7 +803,7 @@ fn extract_if_returned_guards_survive_finalize() {
     let write_txn = db.begin_write().unwrap();
     {
         let mut table = write_txn.open_table(U64_TABLE).unwrap();
-        let mut extracted = extract_all_if!(table, |key, _| key == 5).unwrap();
+        let mut extracted = table.extract_if(.., |key, _| key == 5).unwrap();
         let (key, value) = extracted.next().unwrap().unwrap();
         drop(extracted);
         assert_eq!(key.value(), 5);
@@ -888,7 +833,7 @@ fn extract_if_all_guards_survive_iteration() {
             table.insert(&i, &(i * 10)).unwrap();
         }
         let mut guards = vec![];
-        for entry in extract_all_if!(table, |key, _| key % 2 == 0).unwrap() {
+        for entry in table.extract_if(.., |key, _| key % 2 == 0).unwrap() {
             guards.push(entry.unwrap());
         }
         assert_eq!(guards.len() as u64, elements / 2);
@@ -906,7 +851,7 @@ fn extract_if_all_guards_survive_iteration() {
     {
         let mut table = write_txn.open_table(U64_TABLE).unwrap();
         let mut guards = vec![];
-        let mut iter = extract_all_if!(table, |_, _| true).unwrap();
+        let mut iter = table.extract_if(.., |_, _| true).unwrap();
         for entry in &mut iter {
             guards.push(entry.unwrap());
         }
@@ -941,7 +886,7 @@ fn extract_from_if_alternating_drain() {
     let write_txn = db.begin_write().unwrap();
     {
         let mut table = write_txn.open_table(U64_TABLE).unwrap();
-        let mut extracted = extract_range_if!(table, 1000..9000, |_, _| true).unwrap();
+        let mut extracted = table.extract_if(1000..9000, |_, _| true).unwrap();
         let mut front_next = 1000;
         let mut back_next = 8999;
         let mut front = true;
@@ -998,7 +943,7 @@ fn extract_from_if_alternating_directions() {
         let mut table = write_txn.open_table(U64_TABLE).unwrap();
         let mut expected: std::collections::BTreeSet<u64> =
             (1000..9000).filter(|key| key % 3 == 0).collect();
-        let mut extracted = extract_range_if!(table, 1000..9000, |key, _| key % 3 == 0).unwrap();
+        let mut extracted = table.extract_if(1000..9000, |key, _| key % 3 == 0).unwrap();
         let mut front = true;
         loop {
             let entry = if front {
@@ -1058,7 +1003,7 @@ fn extract_if_alternating_directions_dense_removals() {
         let mut got: Vec<u64> = vec![];
         {
             // Remove everything except key 0, alternating directions.
-            let mut extracted = extract_all_if!(table, |k, _| k != 0).unwrap();
+            let mut extracted = table.extract_if(.., |k, _| k != 0).unwrap();
             let mut front = true;
             loop {
                 let entry = if front {
@@ -1102,7 +1047,7 @@ fn extract_if_alternating_directions_partial_consumption() {
     {
         let mut table = write_txn.open_table(U64_TABLE).unwrap();
         {
-            let mut extracted = extract_all_if!(table, |k, _| k != 0).unwrap();
+            let mut extracted = table.extract_if(.., |k, _| k != 0).unwrap();
             let mut front = true;
             // Consume most of the range, then drop the iterator.
             for _ in 0..280 {
@@ -1146,7 +1091,7 @@ fn extract_if_mostly_forward_occasional_next_back() {
         let mut table = write_txn.open_table(U64_TABLE).unwrap();
         let mut got: Vec<u64> = vec![];
         {
-            let mut extracted = extract_all_if!(table, |k, _| k != 0).unwrap();
+            let mut extracted = table.extract_if(.., |k, _| k != 0).unwrap();
             let mut i = 0u64;
             loop {
                 let entry = if i.is_multiple_of(50) {
@@ -1190,7 +1135,7 @@ fn extract_if_alternating_directions_held_guards() {
         let mut table = write_txn.open_table(U64_TABLE).unwrap();
         let mut held = vec![];
         {
-            let mut extracted = extract_all_if!(table, |k, _| k != 0).unwrap();
+            let mut extracted = table.extract_if(.., |k, _| k != 0).unwrap();
             let mut front = true;
             loop {
                 let entry = if front {
@@ -2018,6 +1963,111 @@ fn get_mut() {
 }
 
 #[test]
+fn get_mut_growth_splits_tree() {
+    let tmpfile = create_tempfile();
+    let mut db = Database::create(tmpfile.path()).unwrap();
+    let definition: TableDefinition<u16, &[u8]> = TableDefinition::new("growth");
+    let write_txn = db.begin_write().unwrap();
+    {
+        let mut table = write_txn.open_table(definition).unwrap();
+        for key in 0..512 {
+            table.insert(key, &[] as &[u8]).unwrap();
+        }
+        assert_eq!(table.stats().unwrap().tree_height(), 1);
+    }
+    write_txn.commit().unwrap();
+    let snapshot = db.begin_read().unwrap();
+
+    let value = vec![42; 32 * 1024];
+    let write_txn = db.begin_write().unwrap();
+    {
+        let mut table = write_txn.open_table(definition).unwrap();
+        for key in 0..512 {
+            if key % 2 == 0 {
+                let mut guard = table.get_mut(key).unwrap().unwrap();
+                for replacement in [&value[..8193], &value[..], &value[..8], &value[..]] {
+                    guard.insert(replacement).unwrap();
+                    assert_eq!(guard.value(), replacement);
+                }
+            } else {
+                table
+                    .entry(key)
+                    .unwrap()
+                    .and_modify(|guard| guard.insert(value.as_slice()))
+                    .unwrap();
+            }
+        }
+        assert_eq!(table.len().unwrap(), 512);
+        // Growing values must split both leaves and ancestors, as ordinary inserts do.
+        assert!(table.stats().unwrap().tree_height() >= 3);
+    }
+    write_txn.commit().unwrap();
+    {
+        let table = snapshot.open_table(definition).unwrap();
+        for key in 0..512 {
+            assert!(table.get(key).unwrap().unwrap().value().is_empty());
+        }
+    }
+    drop(snapshot);
+    assert!(db.check_integrity().unwrap());
+    drop(db);
+
+    let db = Database::open(tmpfile.path()).unwrap();
+    let read_txn = db.begin_read().unwrap();
+    let table = read_txn.open_table(definition).unwrap();
+    for key in 0..512 {
+        assert_eq!(table.get(key).unwrap().unwrap().value(), value);
+    }
+}
+
+#[test]
+fn get_mut_growth_with_variable_keys_and_abort() {
+    let tmpfile = create_tempfile();
+    let mut db = Database::create(tmpfile.path()).unwrap();
+    let keys: Vec<_> = (0..256)
+        .map(|i| format!("shared-prefix-{i:04}-{}", "x".repeat(i % 100)))
+        .collect();
+    let write_txn = db.begin_write().unwrap();
+    {
+        let mut table = write_txn.open_table(STR_TABLE).unwrap();
+        for key in &keys {
+            table.insert(key.as_str(), "old").unwrap();
+        }
+    }
+    write_txn.commit().unwrap();
+    let value = "large".repeat(2000);
+    for commit in [false, true] {
+        let write_txn = db.begin_write().unwrap();
+        {
+            let mut table = write_txn.open_table(STR_TABLE).unwrap();
+            for key in keys.iter().rev() {
+                let mut guard = table.entry(key.as_str()).unwrap().or_insert("").unwrap();
+                assert_eq!(guard.value(), "old");
+                guard.insert(value.as_str()).unwrap();
+                guard.insert("short").unwrap();
+                guard.insert(value.as_str()).unwrap();
+                assert_eq!(guard.value(), value);
+            }
+        }
+        if commit {
+            write_txn.commit().unwrap();
+        } else {
+            write_txn.abort().unwrap();
+        }
+        let read_txn = db.begin_read().unwrap();
+        let table = read_txn.open_table(STR_TABLE).unwrap();
+        assert_eq!(table.len().unwrap(), keys.len() as u64);
+        for key in &keys {
+            assert_eq!(
+                table.get(key.as_str()).unwrap().unwrap().value(),
+                if commit { value.as_str() } else { "old" }
+            );
+        }
+    }
+    assert!(db.check_integrity().unwrap());
+}
+
+#[test]
 fn entry_or_insert() {
     use redb::Entry;
 
@@ -2149,7 +2199,6 @@ fn entry_borrowed_key_in_loop() {
 }
 
 // The key has its own lifetime, so the guard an entry returns can outlive the key
-#[cfg(feature = "experimental-api-5")]
 #[test]
 fn entry_guard_outlives_key() {
     let tmpfile = create_tempfile();
@@ -2177,7 +2226,6 @@ fn entry_guard_outlives_key() {
 
 // Generic code can call entry() repeatedly with keys whose lifetime is unrelated to the table
 // borrow
-#[cfg(feature = "experimental-api-5")]
 #[test]
 fn entry_in_generic_code() {
     fn count<'k, K: Key + 'static>(
@@ -2697,7 +2745,7 @@ fn i128_type() {
     let read_txn = db.begin_read().unwrap();
     let table = read_txn.open_table(definition).unwrap();
     assert_eq!(-2, table.get(&-1).unwrap().unwrap().value());
-    let mut iter: OwnedRange<i128, i128> = range_owned_all!(table, i128).unwrap();
+    let mut iter: OwnedRange<i128, i128> = table.range_owned(..).unwrap();
     for i in -11..10 {
         assert_eq!(iter.next().unwrap().unwrap().1.value(), i);
     }
@@ -2873,7 +2921,7 @@ fn array_type() {
     let hello = b"hello";
     assert_eq!(b"world_123", table.get(hello).unwrap().unwrap().value());
 
-    let mut iter: OwnedRange<&[u8; 5], &[u8; 9]> = range_owned_all!(table, &[u8; 5]).unwrap();
+    let mut iter: OwnedRange<&[u8; 5], &[u8; 9]> = table.range_owned(..).unwrap();
     assert_eq!(iter.next().unwrap().unwrap().1.value(), b"world_123");
     assert!(iter.next().is_none());
 }
@@ -3020,7 +3068,7 @@ fn extract_from_if_empty() {
             table.insert(i, i).unwrap();
         }
         #[expect(clippy::reversed_empty_ranges)]
-        let mut iter = extract_range_if!(table, 500..0, |_, _| true).unwrap();
+        let mut iter = table.extract_if(500..0, |_, _| true).unwrap();
         assert!(iter.next().is_none());
     }
     write_txn.commit().unwrap();
@@ -3623,13 +3671,7 @@ fn range_arc() {
         let read_txn = db.begin_read().unwrap();
         let table = read_txn.open_table(definition).unwrap();
         let start = "hello".to_string();
-        // The 'static range() does not keep the transaction alive, so experimental-api-5 drops it
-        // in favour of range_owned()
-        #[cfg(feature = "experimental-api-5")]
-        let iter = table.range_owned(start.as_str()..).unwrap();
-        #[cfg(not(feature = "experimental-api-5"))]
-        let iter = table.range(start.as_str()..).unwrap();
-        iter
+        table.range_owned(start.as_str()..).unwrap()
     };
     assert_eq!(iter.next().unwrap().unwrap().1.value(), "world");
     assert!(iter.next().is_none());
@@ -4212,7 +4254,7 @@ fn owned_get_signatures() {
 
     assert_eq!(2, table.get(&1).unwrap().unwrap().value());
 
-    let mut iter: OwnedRange<u32, u32> = range_owned_all!(table, u32).unwrap();
+    let mut iter: OwnedRange<u32, u32> = table.range_owned(..).unwrap();
     for i in 0..10 {
         assert_eq!(iter.next().unwrap().unwrap().1.value(), i + 1);
     }
@@ -4222,22 +4264,16 @@ fn owned_get_signatures() {
         assert_eq!(iter.next().unwrap().unwrap().1.value(), i + 1);
     }
     assert!(iter.next().is_none());
-    // Naming the key type is only needed for today's signature: with a `KR` type parameter to
-    // infer, a reference bound is ambiguous.
-    #[cfg(feature = "experimental-api-5")]
     let mut iter = table.range(&0..&10).unwrap();
-    #[cfg(not(feature = "experimental-api-5"))]
-    let mut iter = table.range::<&u32>(&0..&10).unwrap();
     for i in 0..10 {
         assert_eq!(iter.next().unwrap().unwrap().1.value(), i + 1);
     }
     assert!(iter.next().is_none());
 }
 
-// Every range shape the range taking methods accept under experimental-api-5, without a type
-// annotation. `..` in particular carries no key type, which is why the methods take a KeyRange
-// rather than a RangeBounds over a key type parameter.
-#[cfg(feature = "experimental-api-5")]
+// Every range shape the range taking methods accept, without a type annotation. `..` in particular
+// carries no key type, which is why the methods take a KeyRange rather than a RangeBounds over a
+// key type parameter.
 #[test]
 fn range_signature_inference() {
     let tmpfile = create_tempfile();
@@ -4314,7 +4350,7 @@ fn ref_get_signatures() {
 
     let start = vec![0u8];
     let end = vec![10u8];
-    let mut iter = range_all!(table, &[u8]).unwrap();
+    let mut iter = table.range(..).unwrap();
     for i in 0..10 {
         assert_eq!(iter.next().unwrap().unwrap().1.value(), &[i + 1]);
     }
@@ -4413,11 +4449,11 @@ fn signature_lifetimes() {
             table.range(key.as_str()..).unwrap()
         };
 
-        let _ = { extract_all_if!(table, |_, _| true).unwrap() };
+        let _ = { table.extract_if(.., |_, _| true).unwrap() };
 
         let _ = {
             let key = "hi".to_string();
-            extract_range_if!(table, key.as_str().., |_, _| true).unwrap()
+            table.extract_if(key.as_str().., |_, _| true).unwrap()
         };
     }
     write_txn.commit().unwrap();
@@ -4667,20 +4703,15 @@ fn changed_fixed_width_is_refused() {
 
     let write_txn = db.begin_write().unwrap();
     let err = write_txn.open_table(wide).err().unwrap();
-    #[cfg(feature = "experimental-api-5")]
-    let expected =
-        "Current definition of test::Fixed does not match stored definition (width=Some(4))";
-    #[cfg(not(feature = "experimental-api-5"))]
-    let expected = "Current definition of test::Fixed does not match stored definition (width=Some(4), alignment=1)";
-    assert_eq!(err.to_string(), expected);
-    #[cfg(feature = "experimental-api-5")]
-    {
-        let TableError::TypeDefinitionChanged(info) = err else {
-            panic!("expected a changed type definition");
-        };
-        assert_eq!(info.name().name(), "test::Fixed");
-        assert_eq!(info.width(), Some(4));
-    }
+    assert_eq!(
+        err.to_string(),
+        "Current definition of test::Fixed does not match stored definition (width=Some(4))"
+    );
+    let TableError::TypeDefinitionChanged(info) = err else {
+        panic!("expected a changed type definition");
+    };
+    assert_eq!(info.name().name(), "test::Fixed");
+    assert_eq!(info.width(), Some(4));
 }
 
 #[test]
@@ -4707,17 +4738,13 @@ fn nonzero_type_does_not_alias_its_primitive() {
         write_txn.open_table(nonzero_key),
         Err(TableError::TableTypeMismatch { .. })
     ));
-    #[cfg(feature = "experimental-api-5")]
-    {
-        let Err(TableError::TableTypeMismatch(mismatch)) = write_txn.open_table(nonzero_key) else {
-            panic!("expected a type mismatch");
-        };
-        assert_eq!(mismatch.table(), "x");
-        assert_eq!(mismatch.stored_key().name(), "u32");
-        assert_eq!(mismatch.requested_key().name(), "NonZeroU32");
-        assert_eq!(mismatch.requested_value().name(), "u32");
-    }
-    #[cfg(feature = "experimental-api-5")]
+    let Err(TableError::TableTypeMismatch(mismatch)) = write_txn.open_table(nonzero_key) else {
+        panic!("expected a type mismatch");
+    };
+    assert_eq!(mismatch.table(), "x");
+    assert_eq!(mismatch.stored_key().name(), "u32");
+    assert_eq!(mismatch.requested_key().name(), "NonZeroU32");
+    assert_eq!(mismatch.requested_value().name(), "u32");
     assert_eq!(
         write_txn.open_table(nonzero_key).err().unwrap().to_string(),
         "x has key type u32 and value type u32, but was opened with key type NonZeroU32 and \
@@ -4815,25 +4842,25 @@ fn multi_table_commit_writes_are_deterministic() {
     }
 
     impl StorageBackend for RecordingBackend {
-        fn len(&self) -> Result<u64, BackendIoError> {
+        fn len(&self) -> Result<u64, BackendError> {
             self.inner.len()
         }
 
-        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendIoError> {
+        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
             self.inner.read(offset, out)
         }
 
-        fn set_len(&self, len: u64) -> Result<(), BackendIoError> {
+        fn set_len(&self, len: u64) -> Result<(), BackendError> {
             self.log.lock().unwrap().push(BackendEvent::SetLen(len));
             self.inner.set_len(len)
         }
 
-        fn sync_data(&self) -> Result<(), BackendIoError> {
+        fn sync_data(&self) -> Result<(), BackendError> {
             self.log.lock().unwrap().push(BackendEvent::Sync);
             self.inner.sync_data()
         }
 
-        fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendIoError> {
+        fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
             self.log.lock().unwrap().push(BackendEvent::Write {
                 offset,
                 data: data.to_vec(),

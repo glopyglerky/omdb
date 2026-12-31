@@ -2,7 +2,8 @@ use crate::db::TransactionGuard;
 use crate::sync::Mutex;
 use crate::tree_store::btree_base::{
     AccessGuardMut, BRANCH, BranchAccessor, BranchMutator, BtreeHeader, Checksum, DEFERRED, LEAF,
-    LeafAccessor, LeafPageMut, MAX_BTREE_DEPTH, PageType, branch_checksum, leaf_checksum,
+    LeafAccessor, LeafPageMut, MAX_BTREE_DEPTH, PageType, ReplaceValue, branch_checksum,
+    leaf_checksum,
 };
 use crate::tree_store::btree_cursor::{BtreeCursor, BtreeCursorMut, CursorMut, Position};
 use crate::tree_store::btree_iters::{bounds_are_empty, encode_bounds};
@@ -202,21 +203,18 @@ impl UntypedBtreeMut {
             LEAF => leaf_checksum(&page, self.key_width, self.value_width),
             BRANCH => {
                 let accessor = BranchAccessor::new(&page, self.key_width);
-                let mut new_children = vec![];
+                // Only the dirty children, which are usually a small fraction of a branch
+                let mut dirty_children = vec![];
                 for i in 0..accessor.count_children() {
                     let child_page = accessor.child_page(i).unwrap();
                     if self.page_allocator.uncommitted(child_page) {
                         let new_checksum = self.finalize_dirty_checksums_helper(child_page)?;
-                        new_children.push(Some((i, child_page, new_checksum)));
-                    } else {
-                        // Child is clean, skip it
-                        new_children.push(None);
+                        dirty_children.push((i, child_page, new_checksum));
                     }
                 }
 
                 let mut mutator = BranchMutator::new(page.memory_mut());
-                for (child_index, child_page, child_checksum) in new_children.into_iter().flatten()
-                {
+                for (child_index, child_page, child_checksum) in dirty_children {
                     mutator.write_child_page(child_index, child_page, child_checksum);
                 }
 
@@ -363,8 +361,10 @@ pub(crate) struct BtreeMut<K: Key + 'static, V: Value + 'static> {
     // is reused across operations that free committed pages.
     local_freed: Vec<PageNumber>,
     allocated_pages: Arc<PageTracker>,
-    _key_type: PhantomData<K>,
-    _value_type: PhantomData<V>,
+    // No K or V is stored, so these must not affect Send and Sync: AccessGuardMut, which has no
+    // key type, holds the tree as a Send + Sync trait object
+    _key_type: PhantomData<fn() -> K>,
+    _value_type: PhantomData<fn() -> V>,
 }
 
 impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
@@ -556,7 +556,7 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
     }
 
     #[allow(dead_code)]
-    #[cfg(not(redb_no_std))]
+    #[cfg(feature = "std")]
     pub(crate) fn print_debug(&self, include_values: bool) -> Result {
         self.read_tree()?.print_debug(include_values)
     }
@@ -592,6 +592,8 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
             let key_bytes = K::as_bytes(key);
             let query = key_bytes.as_ref();
             let page_mut = if self.page_allocator.uncommitted(root.root) {
+                // The guard may modify the path in place, so its checksums must be recomputed
+                root.checksum = DEFERRED;
                 self.page_allocator.get_page_mut(root.root)?
             } else {
                 let mut freed_pages = self.freed_pages.lock().unwrap();
@@ -612,7 +614,7 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
                 root.checksum = DEFERRED;
                 new_page
             };
-            self.get_mut_helper(None, page_mut, query)
+            self.get_mut_helper(page_mut, query)
         } else {
             Ok(None)
         }
@@ -620,7 +622,6 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
 
     fn get_mut_helper<'txn>(
         &'txn mut self,
-        parent: Option<(PageMut<'txn>, usize)>,
         mut page: PageMut<'txn>,
         query: &[u8],
     ) -> Result<Option<AccessGuardMut<'txn, V>>> {
@@ -630,18 +631,13 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
                 let accessor = LeafAccessor::new(page.memory(), K::fixed_width(), V::fixed_width());
                 if let Some(entry_index) = accessor.find_key::<K>(query) {
                     let (start, end) = accessor.value_range(entry_index).unwrap();
-                    let guard = AccessGuardMut::new(
-                        page,
-                        start,
-                        end - start,
+                    let value = AccessGuardMutInPlace::new(page, start, end - start);
+                    Ok(Some(AccessGuardMut::new(
+                        value,
                         entry_index,
-                        parent,
-                        self.page_allocator.clone(),
-                        self.allocated_pages.clone(),
-                        self.root.as_mut().unwrap(),
+                        self,
                         K::fixed_width(),
-                    );
-                    Ok(Some(guard))
+                    )))
                 } else {
                     Ok(None)
                 }
@@ -652,6 +648,11 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
                     accessor.child_for_key::<K>(query)
                 };
                 let child_page_mut = if self.page_allocator.uncommitted(child_page) {
+                    BranchMutator::new(page.memory_mut()).write_child_page(
+                        child_index,
+                        child_page,
+                        DEFERRED,
+                    );
                     self.page_allocator.get_page_mut(child_page)?
                 } else {
                     let mut freed_pages = self.freed_pages.lock().unwrap();
@@ -674,7 +675,8 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
                     mutator.write_child_page(child_index, new_page.get_page_number(), DEFERRED);
                     new_page
                 };
-                self.get_mut_helper(Some((page, child_index)), child_page_mut, query)
+                drop(page);
+                self.get_mut_helper(child_page_mut, query)
             }
             _ => unreachable!(),
         }
@@ -895,6 +897,26 @@ impl<K: Key + 'static, V: MutInPlaceValue + 'static> BtreeMut<K, V> {
     }
 }
 
+impl<K: Key + 'static, V: Value + 'static> ReplaceValue<V> for BtreeMut<K, V> {
+    fn replace_value<'a>(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<(AccessGuardMutInPlace<'a, V>, usize)> {
+        let mut operation: MutateHelper<'a, '_, K, V> = MutateHelper::new(
+            &mut self.root,
+            &self.page_allocator,
+            &mut self.local_freed,
+            &self.allocated_pages,
+        );
+        let result = operation.insert_bytes(key, value);
+        merge_freed_pages(&self.freed_pages, &mut self.local_freed);
+        let (_, guard) = result?;
+        let index = guard.entry_index::<K>(key);
+        Ok((guard, index))
+    }
+}
+
 pub(crate) struct RawBtree {
     mem: PageResolver,
     root: Option<BtreeHeader>,
@@ -941,21 +963,26 @@ impl RawBtree {
     pub(crate) fn verify_checksum(&self) -> Result<bool> {
         if let Some(header) = self.root {
             let mut visited = Vec::new();
-            self.verify_checksum_helper(header.root, header.checksum, &mut visited)
+            let mut budget = self.mem.page_capacity()?;
+            self.verify_checksum_helper(header.root, header.checksum, &mut visited, &mut budget)
         } else {
             Ok(true)
         }
     }
 
+    // `visited` is the current path, which catches cycles. `budget` caps the visits at the page
+    // count, since a tree with shared pages could otherwise take exponential time to walk
     fn verify_checksum_helper(
         &self,
         page_number: PageNumber,
         expected_checksum: Checksum,
         visited: &mut Vec<PageNumber>,
+        budget: &mut u64,
     ) -> Result<bool> {
-        if visited.len() >= MAX_BTREE_DEPTH || visited.contains(&page_number) {
+        if visited.len() >= MAX_BTREE_DEPTH || visited.contains(&page_number) || *budget == 0 {
             return Ok(false);
         }
+        *budget -= 1;
         visited.push(page_number);
 
         let page = self.mem.get_page(page_number, self.hint)?;
@@ -984,6 +1011,7 @@ impl RawBtree {
                         accessor.child_page(i).unwrap(),
                         accessor.child_checksum(i).unwrap(),
                         visited,
+                        budget,
                     )? {
                         return Ok(false);
                     }
@@ -1232,7 +1260,7 @@ impl<K: Key, V: Value> Btree<K, V> {
     }
 
     #[allow(dead_code)]
-    #[cfg(not(redb_no_std))]
+    #[cfg(feature = "std")]
     pub(crate) fn print_debug(&self, include_values: bool) -> Result {
         if let Some(p) = self.root.map(|x| x.root) {
             let mut pages = vec![self.mem.get_page(p, self.hint)?];
@@ -1357,6 +1385,61 @@ fn stats_helper(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A page modified in place must have DEFERRED stored for it, even if its checksum had
+    // already been computed while it was uncommitted
+    #[test]
+    fn get_mut_defers_checksums_of_in_place_path() {
+        use crate::db::TransactionGuard;
+        use crate::tree_store::{
+            AllocationPolicy, InMemoryBackend, PAGE_SIZE, TransactionalMemory,
+        };
+
+        let (mem, _writer_lock) = TransactionalMemory::new(
+            Box::new(InMemoryBackend::new()),
+            true,
+            PAGE_SIZE,
+            None,
+            0,
+            false,
+            crate::db::ConcurrencyMode::ExclusiveWriter,
+        )
+        .unwrap();
+        mem.reset_allocator_state().unwrap();
+        let page_allocator = PageAllocator::new(Arc::new(mem), AllocationPolicy::Default);
+        let mut tree: BtreeMut<u64, u64> = BtreeMut::new(
+            None,
+            Arc::new(TransactionGuard::Untracked),
+            page_allocator.clone(),
+            Arc::new(Mutex::new(vec![])),
+            Arc::new(PageTracker::ignore()),
+        );
+        for i in 0..1000u64 {
+            tree.insert(&i, &i).unwrap();
+        }
+        tree.finalize_dirty_checksums().unwrap();
+        let root = tree.get_root().unwrap();
+        assert_ne!(root.checksum, DEFERRED);
+        let child_index = {
+            let page = page_allocator.get_page(root.root, PageHint::None).unwrap();
+            assert_eq!(page.memory()[0], BRANCH);
+            let accessor = BranchAccessor::new(&page, u64::fixed_width());
+            let (child_index, child_page) =
+                accessor.child_for_key::<u64>(u64::as_bytes(&500).as_ref());
+            assert!(page_allocator.uncommitted(child_page));
+            assert_ne!(accessor.child_checksum(child_index).unwrap(), DEFERRED);
+            child_index
+        };
+
+        // The same-size value fits, so it is written into the uncommitted leaf in place
+        tree.get_mut(&500).unwrap().unwrap().insert(&5000).unwrap();
+
+        let root = tree.get_root().unwrap();
+        assert_eq!(root.checksum, DEFERRED);
+        let page = page_allocator.get_page(root.root, PageHint::None).unwrap();
+        let accessor = BranchAccessor::new(&page, u64::fixed_width());
+        assert_eq!(accessor.child_checksum(child_index).unwrap(), DEFERRED);
+    }
 
     #[test]
     fn test_page_path_cycle_detection() {
@@ -1504,5 +1587,158 @@ mod tests {
             err_str.contains("Cycle detected in Btree pages"),
             "Expected cycle error, got: {err_str}"
         );
+    }
+
+    // Each branch has the next one as both of its children, so the walk visits 2^(levels + 1) - 1
+    // pages: more than the database holds
+    #[test]
+    fn verify_checksum_stops_a_walk_longer_than_the_database() {
+        use crate::tree_store::btree_base::{RawBranchBuilder, RawLeafBuilder};
+        use crate::tree_store::{
+            AllocationPolicy, InMemoryBackend, PAGE_SIZE, TransactionalMemory,
+        };
+
+        let (mem, _writer_lock) = TransactionalMemory::new(
+            Box::new(InMemoryBackend::new()),
+            true,
+            PAGE_SIZE,
+            None,
+            0,
+            false,
+            crate::db::ConcurrencyMode::ExclusiveWriter,
+        )
+        .unwrap();
+        mem.reset_allocator_state().unwrap();
+        let mem = Arc::new(mem);
+        let page_allocator = PageAllocator::new(mem.clone(), AllocationPolicy::Default);
+        let allocated_pages = PageTracker::new_tracking();
+
+        let mut leaf = page_allocator
+            .allocate(PAGE_SIZE, &allocated_pages)
+            .unwrap();
+        {
+            let mut builder = RawLeafBuilder::new(leaf.memory_mut(), 1, Some(8), Some(8), 8);
+            builder.append(b"key12345", b"value123");
+        }
+        let mut child = (
+            leaf.get_page_number(),
+            leaf_checksum(&leaf, Some(8), Some(8)).unwrap(),
+        );
+        drop(leaf);
+        let levels = 8;
+        for _ in 0..levels {
+            let mut branch = page_allocator
+                .allocate(PAGE_SIZE, &allocated_pages)
+                .unwrap();
+            {
+                let mut builder = RawBranchBuilder::new(branch.memory_mut(), 1, Some(8));
+                builder.write_first_page(child.0, child.1);
+                builder.write_nth_key(b"key12345", child.0, child.1, 0);
+            }
+            child = (
+                branch.get_page_number(),
+                branch_checksum(&branch, Some(8)).unwrap(),
+            );
+        }
+
+        let resolver = PageResolver::new(mem);
+        assert!(resolver.page_capacity().unwrap() < (1 << (levels + 1)) - 1);
+        let header = BtreeHeader {
+            root: child.0,
+            checksum: child.1,
+            length: 1 << levels,
+        };
+        let raw_btree = RawBtree::new(Some(header), Some(8), Some(8), resolver, PageHint::None);
+        assert!(!raw_btree.verify_checksum().unwrap());
+    }
+
+    // A page that two parents share verifies, since each records the checksum the page has. A
+    // read-only open that checks integrity must still reject it: with enough levels of sharing,
+    // a scan of such a tree does not end
+    #[cfg(feature = "std")]
+    #[test]
+    fn check_integrity_on_read_only_open_rejects_a_shared_page() {
+        use crate::db::ConcurrencyMode;
+        use crate::transaction_tracker::TransactionId;
+        use crate::tree_store::btree_base::{RawBranchBuilder, RawLeafBuilder};
+        use crate::tree_store::file_backend::FileBackend;
+        use crate::tree_store::{
+            AllocationPolicy, InternalTableDefinition, PAGE_SIZE, ShrinkPolicy, TableType,
+            TransactionalMemory,
+        };
+        use crate::{Database, DatabaseError, StorageError};
+
+        let tmpfile = crate::create_tempfile();
+        let (mem, writer_lock) = TransactionalMemory::new(
+            Box::new(FileBackend::from_file(tmpfile.reopen().unwrap())),
+            true,
+            PAGE_SIZE,
+            None,
+            0,
+            false,
+            ConcurrencyMode::ExclusiveWriter,
+        )
+        .unwrap();
+        mem.reset_allocator_state().unwrap();
+        let mem = Arc::new(mem);
+        let page_allocator = PageAllocator::new(mem.clone(), AllocationPolicy::Default);
+        let allocated_pages = PageTracker::new_tracking();
+
+        // The table tree: a branch whose two children are the same leaf, which defines one table
+        let name = b"t";
+        let definition = InternalTableDefinition::new::<u64, u64>(TableType::Normal, None, 0);
+        let definition = InternalTableDefinition::as_bytes(&definition);
+        let mut leaf = page_allocator
+            .allocate(PAGE_SIZE, &allocated_pages)
+            .unwrap();
+        {
+            let mut builder = RawLeafBuilder::new(leaf.memory_mut(), 1, None, None, name.len());
+            builder.append(name, &definition);
+        }
+        let leaf_number = leaf.get_page_number();
+        let leaf_checksum = leaf_checksum(&leaf, None, None).unwrap();
+        drop(leaf);
+        let mut branch = page_allocator
+            .allocate(PAGE_SIZE, &allocated_pages)
+            .unwrap();
+        {
+            let mut builder = RawBranchBuilder::new(branch.memory_mut(), 1, None);
+            builder.write_first_page(leaf_number, leaf_checksum);
+            builder.write_nth_key(name, leaf_number, leaf_checksum, 0);
+        }
+        // A walk reaches the table once through each child, so this is the count it finds
+        let root = BtreeHeader::new(
+            branch.get_page_number(),
+            branch_checksum(&branch, None).unwrap(),
+            2,
+        );
+        drop(branch);
+        mem.commit(
+            Some(root),
+            None,
+            TransactionId::new(1),
+            true,
+            ShrinkPolicy::Never,
+            None,
+        )
+        .unwrap();
+
+        // Every checksum is the one its parent records
+        assert!(Database::verify_primary_checksums(mem.clone()).unwrap());
+        mem.close(None).unwrap();
+        drop(page_allocator);
+        drop(mem);
+        drop(writer_lock);
+
+        let Err(err) = Database::builder()
+            .set_check_integrity_on_open(true)
+            .open_read_only(tmpfile.path())
+        else {
+            panic!("opened a table tree with a shared page");
+        };
+        let DatabaseError::Storage(StorageError::Corrupted(message)) = err else {
+            panic!("expected Corrupted, got {err:?}");
+        };
+        assert!(message.contains("already allocated"), "{message}");
     }
 }
